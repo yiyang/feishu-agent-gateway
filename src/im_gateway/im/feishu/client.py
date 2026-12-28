@@ -418,12 +418,13 @@ class FeishuClient(ChannelAdapter):
             timestamp_tolerance=self._settings.webhook_tolerance_seconds,
         )
         body_str = body.decode("utf-8")
+        lower_headers = {str(k).lower(): str(v) for k, v in headers.items()}
         if self._settings.feishu_encrypt_key.get_secret_value():
             if not crypto.verify_signature(
-                timestamp=headers.get("X-Lark-Request-Timestamp", ""),
-                nonce=headers.get("X-Lark-Request-Nonce", ""),
+                timestamp=lower_headers.get("x-lark-request-timestamp", ""),
+                nonce=lower_headers.get("x-lark-request-nonce", ""),
                 body=body_str,
-                signature=headers.get("X-Lark-Signature", ""),
+                signature=lower_headers.get("x-lark-signature", ""),
             ):
                 raise SignatureError("invalid webhook signature")
         else:

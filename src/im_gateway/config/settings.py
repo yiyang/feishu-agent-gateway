@@ -102,6 +102,38 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = Field(default=60, ge=1)
     audit_retention_days: int = Field(default=90, ge=1)
     allowed_origins: tuple[str, ...] = ()
+    admin_enabled: bool = True
+    admin_token: SecretStr = Field(default=SecretStr(""))
+    admin_api_tokens: dict[str, str] = Field(default_factory=dict)  # token -> RBAC subject_id
+    policy_file: Path | None = None
+    enable_pii_outbound_mask: bool = False
+
+    # ---- Multi-channel credentials (optional; only enabled channels configured) --
+    wecom_corp_id: str = ""
+    wecom_corp_secret: SecretStr = Field(default=SecretStr(""))
+    wecom_agent_id: str = ""
+    wecom_token: str = ""
+    wecom_aes_key: str = ""
+    dingtalk_secret: str = ""
+    dingtalk_webhook_url: str = ""
+    slack_bot_token: SecretStr = Field(default=SecretStr(""))
+    slack_signing_secret: SecretStr = Field(default=SecretStr(""))
+
+    # ---- Orchestration, plugins & media -----------------------------------
+    agent_fallback_chain: list[str] = Field(default_factory=list)
+    enable_builtin_plugins: bool = True
+    enable_agent_tools: bool = False
+    plugin_sandbox_mode: Literal["inprocess", "subprocess", "off"] = "inprocess"
+    worker_count: int = Field(default=4, ge=1, le=128)
+    alert_webhook_url: str = ""
+    alert_webhook_kind: Literal["generic", "feishu", "dingtalk"] = "generic"
+    otlp_endpoint: str = ""
+    asr_base_url: str = ""
+    asr_api_key: SecretStr = Field(default=SecretStr(""))
+    tts_base_url: str = ""
+    tts_api_key: SecretStr = Field(default=SecretStr(""))
+    tts_model: str = "tts-1"
+    tts_voice: str = "alloy"
 
     @field_validator("feishu_app_id")
     @classmethod

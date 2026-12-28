@@ -56,6 +56,7 @@ class PersistentWorkerPool:
         self._tasks: list[asyncio.Task[None]] = []
         self._inflight_tasks: set[asyncio.Task[None]] = set()
         self._stopping = asyncio.Event()
+        self._paused = False
         self._semaphore = asyncio.Semaphore(self.worker_count)
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._chat_locks_guard = asyncio.Lock()
@@ -114,9 +115,22 @@ class PersistentWorkerPool:
             metrics.counter("gateway.duplicate_events").inc(event.channel.value)
         return ok
 
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def pause(self) -> None:
+        self._paused = True
+
+    def resume(self) -> None:
+        self._paused = False
+
     async def _worker_loop(self, idx: int) -> None:
         while not self._stopping.is_set():
             try:
+                if self._paused:
+                    await asyncio.sleep(self.poll_interval)
+                    continue
                 claimed = await asyncio.to_thread(
                     self.queue_repo.claim,
                     worker_id=f"{self.worker_id}.{idx}",
@@ -221,6 +235,7 @@ class PersistentWorkerPool:
         base.update({
             "workers": self.worker_count,
             "tracked_tasks": len(self._tasks),
+            "paused": self._paused,
             "circuit": self.circuit_breaker.snapshot() if self.circuit_breaker else None,
         })
         return base

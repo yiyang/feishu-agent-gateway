@@ -150,7 +150,7 @@ class ThreatDetector:
         """Neutralize delimiter spoofing while keeping the user's underlying intent legible."""
         cleaned = text
         for token in ("<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|system|>", "[INST]", "[/INST]"):
-            cleaned = cleaned.replace(token, f"[已过滤分隔符]")
+            cleaned = cleaned.replace(token, "[已过滤分隔符]")
         cleaned = re.sub(r"</?system\s*>", "[system-tag]", cleaned)
         return cleaned
 

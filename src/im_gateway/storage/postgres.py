@@ -651,6 +651,14 @@ class PGQueueRepository:
             )
             return int(cur.rowcount)
 
+    def cleanup_done(self, before: datetime) -> int:
+        with self.repo.connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM event_queue WHERE status IN ('done','dead') AND updated_at < %s",
+                (before.isoformat(),),
+            )
+            return int(cur.rowcount)
+
     def stats(self) -> dict[str, int]:
         out = {"pending": 0, "processing": 0, "done": 0, "failed": 0, "dead": 0}
         with self.repo.connection() as conn:

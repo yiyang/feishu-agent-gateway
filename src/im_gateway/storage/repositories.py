@@ -14,7 +14,6 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Iterable
 
-from im_gateway.domain.enums import ChannelType, DeliveryStatus, EventPriority, MessageType
 from im_gateway.domain.events import EventEnvelope
 from im_gateway.observability.logging import get_logger
 from im_gateway.security.integrity import GENESIS_HASH, compute_entry_hash
@@ -177,6 +176,23 @@ class QueueRepository:
                 (next_run, error[:1000], _now(), queue_id),
             )
             return True
+
+    def retry_item(self, queue_id: int, *, reset_attempts: bool = True) -> bool:
+        """Operator-forced retry of a dead/done/failed/stuck item back to pending."""
+        now_s = _now()
+        with self.repo.connection() as conn:
+            if reset_attempts:
+                cur = conn.execute(
+                    "UPDATE event_queue SET status='pending', attempts=0, next_run_at=?, lease_until=NULL, "
+                    "worker_id=NULL, updated_at=? WHERE id=? AND status IN ('dead','done','failed','pending','processing')",
+                    (now_s, now_s, queue_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE event_queue SET status='pending', next_run_at=?, lease_until=NULL, worker_id=NULL, updated_at=? WHERE id=?",
+                    (now_s, now_s, queue_id),
+                )
+            return cur.rowcount > 0
 
     def extend_lease(self, queue_id: int, lease_seconds: float) -> None:
         lease_until = _iso(datetime.now(UTC) + timedelta(seconds=lease_seconds))

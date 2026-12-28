@@ -181,7 +181,7 @@ class ComplianceService:
 
         # Cross-table cleanup inside one atomic transaction (audit chain excluded by design).
         with self.repo.connection() as conn:
-            cur = conn.execute("BEGIN IMMEDIATE")
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 if scope in ("all", "messages"):
                     report["deleted"]["message_archive"] = conn.execute(
