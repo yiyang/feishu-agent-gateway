@@ -15,6 +15,7 @@ class PluginContext:
     """Capabilities granted to a plugin, gated by its manifest permissions."""
 
     manifest_permissions: set[Permission]
+    config: dict[str, Any] = field(default_factory=dict)
     events: list[str] = field(default_factory=list)
     outbound: list[str] = field(default_factory=list)
     storage: dict[str, Any] = field(default_factory=dict)

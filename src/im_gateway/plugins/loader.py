@@ -25,6 +25,7 @@ class PluginLoader:
 
     def __init__(self, root: Path, sandbox: PluginSandbox | None = None, hook_bus: Any = None) -> None:
         self.root = Path(root)
+        self._configs: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
         self._sandbox = sandbox or PluginSandbox()
         self._plugins: dict[str, PluginBase] = {}
@@ -73,7 +74,9 @@ class PluginLoader:
         if plugin is None:
             raise PluginLoadError(f"plugin '{manifest.name}' has no PluginBase subclass")
 
-        ctx = PluginContext(manifest_permissions=set(manifest.permissions))
+        merged_cfg = dict(manifest.default_config or {})
+        merged_cfg.update(self._configs.get(manifest.name) or {})
+        ctx = PluginContext(manifest_permissions=set(manifest.permissions), config=merged_cfg)
         self._sandbox.execute(plugin.on_load, ctx)
         with self._lock:
             self._plugins[manifest.name] = plugin
@@ -204,6 +207,20 @@ class PluginLoader:
                 self._force_enabled.discard(name)
                 self._unbind_plugin_hooks(name)
             return True
+
+    def set_config(self, name: str, config: dict[str, Any]) -> bool:
+        """Apply new configuration live to a running in-process plugin instance."""
+        with self._lock:
+            self._configs[name] = dict(config)
+            ctx = self._contexts.get(name)
+            plugin = self._plugins.get(name)
+        if ctx is None or plugin is None:
+            return False
+        ctx.config = dict(config)
+        cb = getattr(plugin, "on_config_update", None)
+        if callable(cb):
+            self._sandbox.execute(cb, config)
+        return True
 
     def reload_plugin(self, name: str) -> bool:
         folder = self.root / name

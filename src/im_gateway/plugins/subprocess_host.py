@@ -68,6 +68,8 @@ class SubprocessPluginClient:
         self._next_id = 1
         self._started_once = False
         self.stats = SandboxStats()
+        self.bound_hooks: list[str] = []
+        self.hook_priorities: dict[str, int] = {}
 
     # ---- lifecycle -------------------------------------------------------
     def _set_limits(self) -> None:
@@ -119,12 +121,19 @@ class SubprocessPluginClient:
         self._stderr_thread = threading.Thread(target=self._stderr_loop, daemon=True)
         self._stderr_thread.start()
         self._started_once = True
-        self._rpc_raw("load", {
+        res = self._rpc_raw("load", {
             "folder": str(self.folder),
             "entry": self.manifest.entry,
             "permissions": [p.value for p in self.manifest.permissions],
+            "hooks": list(self.manifest.hooks),
             "config": self.config,
         }, timeout=self.manifest.resources.max_wall_seconds)
+        if isinstance(res, dict):
+            self.bound_hooks = [str(h) for h in (res.get("hooks") or [])]
+            self.hook_priorities = {str(k): int(v) for k, v in (res.get("priorities") or {}).items()}
+        else:
+            self.bound_hooks = []
+            self.hook_priorities = {}
 
     def _stderr_loop(self) -> None:
         """Drain child stderr continuously to avoid pipe-buffer deadlock."""
@@ -133,7 +142,7 @@ class SubprocessPluginClient:
             for line in self._proc.stderr:
                 text = line.strip()[:300]
                 if text:
-                    logger.info("plugin_stderr", extra={"plugin": self.manifest.name, "msg": text})
+                    logger.info("plugin_stderr", extra={"plugin": self.manifest.name, "line": text})
         except (ValueError, OSError):
             pass
 
@@ -227,9 +236,9 @@ class SubprocessPluginClient:
                 raise SubprocessPluginError(str(msg["error"]))
             return msg.get("result")
 
-    def _call(self, method: str, params: dict[str, Any]) -> Any:
+    def _call(self, method: str, params: dict[str, Any], timeout_override: float | None = None) -> Any:
         with self._lock:
-            timeout = self.manifest.resources.max_wall_seconds
+            timeout = timeout_override if timeout_override is not None else self.manifest.resources.max_wall_seconds
             t0 = time.perf_counter()
             self.stats.calls += 1
             try:
@@ -270,16 +279,91 @@ class SubprocessPluginClient:
     def handle(self, event_dict: dict[str, Any]) -> str | None:
         return self._call("handle", {"event": event_dict})
 
+    def call_hook(self, hook: str, payload: dict[str, Any], timeout_seconds: float | None = None) -> dict[str, Any] | None:
+        res = self._call("hook", {"hook": hook, "payload": payload}, timeout_override=timeout_seconds)
+        return res if isinstance(res, dict) else None
+
+    def set_config(self, config: dict[str, Any]) -> bool:
+        self._call("set_config", {"config": config})
+        self.config = dict(config)
+        return True
+
 
 class SandboxedPluginLoader:
-    """Drop-in style loader running each plugin in an isolated subprocess."""
+    """Loader running each plugin in an isolated subprocess, with HookBus IPC bridging.
 
-    def __init__(self, root: Path) -> None:
+    Hooks declared in ``plugin.yaml`` (``manifest.hooks``) are bound onto the host
+    ``HookBus`` as async IPC bridges. All bridge calls execute via ``asyncio.to_thread``
+    so a slow child process never blocks the gateway event loop, and RPC timeouts
+    kill and recycle the hung child process before the HookBus timeout expires.
+    """
+
+    def __init__(self, root: Path, hook_bus: Any = None, *, hook_timeout_seconds: float = 5.0) -> None:
         self.root = Path(root)
+        self._hook_bus = hook_bus
+        self.hook_timeout_seconds = max(1.0, hook_timeout_seconds)
         self._clients: dict[str, SubprocessPluginClient] = {}
         self._enabled: dict[str, bool] = {}
+        self._manifests: dict[str, PluginManifest] = {}
+        self._bound_hooks: dict[str, list[str]] = {}
+        self._configs: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
 
+    # ---- Hook bridging ---------------------------------------------------
+    def set_hook_bus(self, bus: Any) -> None:
+        with self._lock:
+            for name in list(self._bound_hooks):
+                self._unbind_client_hooks_locked(name)
+            self._hook_bus = bus
+            for name, client in list(self._clients.items()):
+                if self._enabled.get(name, False) and name in self._manifests:
+                    self._bind_client_hooks_locked(name, client, self._manifests[name])
+
+    def _make_hook_bridge(self, plugin_name: str, hook_name: str, rpc_timeout: float):
+        async def _bridge(payload: dict[str, Any]) -> dict[str, Any] | None:
+            import asyncio
+
+            with self._lock:
+                client = self._clients.get(plugin_name)
+                enabled = self._enabled.get(plugin_name, False)
+            if client is None or not enabled:
+                return None
+            return await asyncio.to_thread(client.call_hook, hook_name, payload, rpc_timeout)
+
+        return _bridge
+
+    def _unbind_client_hooks_locked(self, name: str) -> None:
+        self._bound_hooks.pop(name, None)
+        if self._hook_bus is not None:
+            self._hook_bus.unregister_plugin(name)
+
+    def _bind_client_hooks_locked(self, name: str, client: SubprocessPluginClient, manifest: PluginManifest) -> None:
+        self._unbind_client_hooks_locked(name)
+        if self._hook_bus is None or not self._enabled.get(name, False):
+            return
+        bound: list[str] = []
+        for h in client.bound_hooks:
+            prio = int(client.hook_priorities.get(h, 100))
+            bus_timeout = max(0.5, min(manifest.resources.max_wall_seconds, self.hook_timeout_seconds))
+            rpc_timeout = max(0.3, bus_timeout - 0.3)
+            bridge = self._make_hook_bridge(name, h, rpc_timeout)
+            self._hook_bus.register(name, h, bridge, priority=prio, timeout_seconds=bus_timeout)
+            bound.append(h)
+        if bound:
+            self._bound_hooks[name] = bound
+            logger.info("sandboxed_hooks_bound", extra={"plugin": name, "hooks": bound})
+
+    def _effective_config_locked(self, name: str, manifest: PluginManifest) -> dict[str, Any]:
+        merged = dict(manifest.default_config or {})
+        merged.update(self._configs.get(name) or {})
+        return merged
+
+    def _spawn_client_locked(self, folder: Path, manifest: PluginManifest) -> SubprocessPluginClient:
+        client = SubprocessPluginClient(folder, manifest, config=self._effective_config_locked(manifest.name, manifest))
+        client.ensure_started()
+        return client
+
+    # ---- Lifecycle -------------------------------------------------------
     def load_all(self) -> list[str]:
         from im_gateway.plugins.sandbox import check_source
 
@@ -299,17 +383,27 @@ class SandboxedPluginLoader:
                         continue
                     entry_src = (folder / manifest.entry).read_text(encoding="utf-8")
                     check_source(entry_src)
-                    client = SubprocessPluginClient(folder, manifest)
-                    client.ensure_started()
+                    client = self._spawn_client_locked(folder, manifest)
                     old = self._clients.get(manifest.name)
                     if old is not None:
+                        self._unbind_client_hooks_locked(manifest.name)
                         old.close()
                     self._clients[manifest.name] = client
+                    self._manifests[manifest.name] = manifest
                     self._enabled[manifest.name] = True
+                    self._bind_client_hooks_locked(manifest.name, client, manifest)
                     loaded.append(manifest.name)
                 except Exception as exc:
                     logger.error("sandboxed_load_failed", extra={"folder": folder.name, "error": str(exc)})
         return sorted(loaded)
+
+    def names(self) -> list[str]:
+        with self._lock:
+            return sorted(self._clients)
+
+    def reload_all(self) -> list[str]:
+        self.close_all()
+        return self.load_all()
 
     def dispatch(self, event: Any) -> str | None:
         data = event.model_dump(mode="json") if hasattr(event, "model_dump") else event
@@ -325,9 +419,13 @@ class SandboxedPluginLoader:
 
     def set_enabled(self, name: str, enabled: bool) -> bool:
         with self._lock:
-            if name not in self._clients:
+            if name not in self._clients and name not in self._manifests:
                 return False
             self._enabled[name] = enabled
+            if enabled and name in self._clients and name in self._manifests:
+                self._bind_client_hooks_locked(name, self._clients[name], self._manifests[name])
+            elif not enabled:
+                self._unbind_client_hooks_locked(name)
             return True
 
     def reload_plugin(self, name: str) -> bool:
@@ -335,19 +433,39 @@ class SandboxedPluginLoader:
         if not folder.exists():
             return False
         with self._lock:
-            old = self._clients.get(name)
-            if old:
-                old.close()
-                del self._clients[name]
+            was_enabled = self._enabled.get(name, True)
+            self._unbind_client_hooks_locked(name)
+            old = self._clients.pop(name, None)
+        if old is not None:
+            old.close()
         manifest = PluginManifest.from_file(folder / "plugin.yaml")
-        client = SubprocessPluginClient(folder, manifest)
         with self._lock:
+            client = self._spawn_client_locked(folder, manifest)
             self._clients[name] = client
-            self._enabled[name] = True
+            self._manifests[name] = manifest
+            self._enabled[name] = was_enabled
+            if was_enabled:
+                self._bind_client_hooks_locked(name, client, manifest)
         return True
+
+    def set_config(self, name: str, config: dict[str, Any]) -> bool:
+        """Push new configuration live into the plugin child process and cache for reloads."""
+        with self._lock:
+            self._configs[name] = dict(config)
+            client = self._clients.get(name)
+        if client is None:
+            return False
+        try:
+            client.set_config(config)
+            return True
+        except Exception as exc:
+            logger.warning("sandboxed_set_config_failed", extra={"plugin": name, "error": str(exc)})
+            return False
 
     def close_all(self) -> None:
         with self._lock:
+            for name in list(self._clients):
+                self._unbind_client_hooks_locked(name)
             for c in self._clients.values():
                 c.close()
             self._clients.clear()
@@ -355,6 +473,13 @@ class SandboxedPluginLoader:
     def stats(self) -> list[dict[str, Any]]:
         with self._lock:
             return [
-                {"name": n, "enabled": self._enabled.get(n, False), **c.stats.to_dict()}
+                {
+                    "name": n,
+                    "enabled": self._enabled.get(n, False),
+                    "version": self._manifests.get(n).version if self._manifests.get(n) else "",
+                    "hooks_bound": len(self._bound_hooks.get(n, [])),
+                    "hooks_active": list(self._bound_hooks.get(n, [])),
+                    **c.stats.to_dict(),
+                }
                 for n, c in sorted(self._clients.items())
             ]

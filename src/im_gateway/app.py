@@ -238,7 +238,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             except Exception as exc:
                 logger.warning("builtin_plugins_install_failed", extra={"error": str(exc)})
         if cfg.plugin_sandbox_mode == "subprocess":
-            plugins_sandbox = SandboxedPluginLoader(plugin_root)
+            plugins_sandbox = SandboxedPluginLoader(plugin_root, hook_bus=hook_bus)
             try:
                 plugins_sandbox.load_all()
             except Exception as exc:

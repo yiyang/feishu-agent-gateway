@@ -633,6 +633,9 @@ class AdminService:
         if self.ctx.plugins_sandbox is not None:
             if name:
                 results[f"subprocess:{name}"] = bool(self.ctx.plugins_sandbox.reload_plugin(name))
+            elif hasattr(self.ctx.plugins_sandbox, "reload_all"):
+                self.ctx.plugins_sandbox.reload_all()
+                results["subprocess:*"] = True
             else:
                 self.ctx.plugins_sandbox.close_all()
                 self.ctx.plugins_sandbox.load_all()
@@ -649,8 +652,17 @@ class AdminService:
                 raise ValueError("插件配置校验失败: " + "; ".join(errs))
         existing = self.plugin_state_repo.get(name) or {}
         self.plugin_state_repo.save(name, config=config, version=existing.get("version", ""))
-        self._audit("admin.plugin_config", actor=actor, resource=name, detail={"keys": list(config.keys())})
-        return {"name": name, "config": config}
+        # Push config live to running instances so no manual restart is required.
+        applied_live = False
+        for loader in (self.ctx.plugins_inprocess, self.ctx.plugins_sandbox):
+            if loader is not None and hasattr(loader, "set_config"):
+                try:
+                    if loader.set_config(name, config):
+                        applied_live = True
+                except Exception as exc:
+                    logger.warning("plugin_live_config_failed", extra={"plugin": name, "error": str(exc)})
+        self._audit("admin.plugin_config", actor=actor, resource=name, detail={"keys": list(config.keys()), "applied_live": applied_live})
+        return {"name": name, "config": config, "applied_live": applied_live}
 
     def _find_manifest(self, name: str) -> Any:
         roots: list[Path] = []

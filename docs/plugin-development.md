@@ -64,7 +64,9 @@ class HelloPlugin(PluginBase):
         return f"你好，{event.sender_id}！配置 greeting={ctx.config.get('greeting', '默认')}"
 ```
 
-生命周期方法：`on_load(self, ctx: PluginContext)`、`on_unload(self)`、`can_handle(self, event) -> bool`、`handle(self, event, ctx) -> str | None`。
+生命周期方法：`on_load(self, ctx: PluginContext)`、`on_unload(self)`、`on_config_update(self, config: dict)`（可选，配置热更新时回调）、`can_handle(self, event) -> bool`、`handle(self, event, ctx) -> str | None`。
+
+`PluginContext.config` 是正式的 `dict[str, Any]` 字段（默认 `{}`），加载时以 `manifest.default_config` 初始化并叠加管理端已保存的配置覆盖。通过 Admin API `PUT /admin/api/v1/plugins/{name}/config` 修改配置时，网关会**立即热推送到运行中的插件实例**（更新 `ctx.config` 并回调 `on_config_update`），无需重启进程；`reload_plugin` 也会保留热更新后的配置覆盖，而不是回退到 manifest 默认值。
 
 ## 3. Hook 列表
 
@@ -92,6 +94,17 @@ Hook 函数签名：`def hook(payload: dict) -> dict | None`（支持同步或 `
 - 单个插件默认超时 `5.0s`；同步函数通过 `asyncio.to_thread` 在独立线程执行，因此阻塞型同步 Hook 超时同样能按时返回、不阻塞事件循环；
 - 连续出错达到 `max_consecutive_errors`（默认 5 次）会自动熔断停用该 Hook，可通过 `reenable(plugin, hook)` 恢复；
 - `stop_on_cancel=True` 时遇到取消标记立即停止后续 Hook。
+
+### 子进程沙箱 HookBus IPC 桥（`IMGW_PLUGIN_SANDBOX_MODE=subprocess`）
+
+子进程沙箱模式下，`SandboxedPluginLoader` 与进程内加载器遵循**完全一致的 Hook 契约**（`manifest.hooks` 过滤、三种查找顺序、`HOOK_PRIORITIES` 优先级、`async def` 支持）：
+
+- `load` RPC 阶段由子进程 worker 在本地解析 `manifest.hooks` 对应的处理函数及优先级，返回给宿主；宿主把每个有效 Hook 注册为 `HookBus` 上的异步 IPC 桥函数，因此沙箱 Hook 与宿主/进程内 Hook 按 `priority` 交错排序执行，payload 合并规则完全相同。
+- 子进程内的 `async def` Hook 由 worker 事件循环执行；插件里的 `print(...)` 自动重定向到 stderr 日志，不会污染 stdout 上的 JSON-RPC 协议流。
+- **超时与进程隔离**：桥接通过 `asyncio.to_thread` 调用子进程 RPC，RPC 超时时间略短于 `HookBus` 超时（预留 0.3s 余量）。子进程卡死时先触发 RPC 超时并立即 SIGKILL 回收子进程，`HookBus` 只记一次错误而不产生悬挂线程；下次调用通过 `ensure_started()` 自动拉起新子进程，桥接器动态查找当前 client 无需重新注册。
+- **熔断联动**：子进程 Hook 抛异常或连续超时同样计入 `HookBus` 的 `consecutive_errors`，达到上限后自动熔断；也可通过 `hook_bus.reenable(...)` 恢复。
+- **启停与生命周期对齐**：`set_enabled(name, False)` 同时停止 `dispatch` 和全部 Hook（桥接解绑）；`reload_plugin` 保留管理员设置的禁用状态，不会偷偷重新启用；`close_all` / `reload_all` 自动解绑旧桥接，杜绝重复注册。子进程收到 `shutdown` 时会先调用插件 `on_unload()` 再退出。
+- `AdminService.list_plugins` / `GET /admin/api/v1/plugins` 中，子进程插件的 `stats` 包含 `hooks_bound` 与 `hooks_active` 列表。
 
 ## 4. 沙箱安全约束（重要）
 
