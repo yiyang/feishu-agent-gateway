@@ -95,13 +95,15 @@ class PluginLoader:
                     )
 
     def dispatch(self, event: object) -> str | None:
-        """Return the first plugin reply, or None to fall through."""
+        """Return the first non-None plugin reply, or None to fall through."""
         with self._lock:
             candidates = [(name, plugin, self._contexts[name]) for name, plugin in self._plugins.items()]
         for name, plugin, ctx in candidates:
             try:
                 if self._sandbox.execute(plugin.can_handle, event):
-                    return self._sandbox.execute(plugin.handle, event, ctx)
+                    reply = self._sandbox.execute(plugin.handle, event, ctx)
+                    if reply is not None:
+                        return reply
             except Exception as exc:
                 logger.error("plugin_handle_failed", extra={"plugin": name, "error": str(exc)})
         return None
