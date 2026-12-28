@@ -26,7 +26,13 @@ from im_gateway.agent.orchestrator import MultiAgentOrchestrator
 from im_gateway.agent.persona import PersonaRegistry
 from im_gateway.agent.provider import AgentError, AgentResult, HeadlessAgentProvider
 from im_gateway.agent.slash import SlashCommandEngine
-from im_gateway.agent.tools import ToolRegistry, run_tool_loop
+from im_gateway.agent.tool_governance import ToolApprovalPending
+from im_gateway.agent.tools import (
+    ToolExecutionContext,
+    ToolRegistry,
+    current_tool_event_var,
+    run_tool_loop,
+)
 from im_gateway.config.settings import Settings
 from im_gateway.domain.enums import ChannelType, SessionState
 from im_gateway.domain.events import EventEnvelope
@@ -72,6 +78,7 @@ class AgentRuntime:
         allowed_tools: set[str] | None = None,
         max_tool_rounds: int = 3,
         prompt_hook: Any = None,
+        tool_governor: Any = None,
     ) -> None:
         self._provider = provider
         self._repo = repo
@@ -89,6 +96,7 @@ class AgentRuntime:
         )
         self.allowed_tools = allowed_tools
         self.max_tool_rounds = max_tool_rounds
+        self.tool_governor = tool_governor
         self.prompt_hook = prompt_hook
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._chat_locks: dict[str, asyncio.Lock] = {}
@@ -132,13 +140,31 @@ class AgentRuntime:
             self._chat_locks[chat_id] = asyncio.Lock()
         return self._chat_locks[chat_id]
 
-    async def handle(self, event: EventEnvelope, *, stream_delta_cb: Any = None) -> TurnResult:
+    async def handle(
+        self,
+        event: EventEnvelope,
+        *,
+        stream_delta_cb: Any = None,
+        preapproved_tools: list[dict[str, Any]] | None = None,
+    ) -> TurnResult:
         """Process one inbound message event end-to-end (serialized per chat)."""
         lock = self._get_chat_lock(f"{event.channel.value}:{event.chat_id}")
-        async with lock:
-            return await self._handle_inner(event, stream_delta_cb=stream_delta_cb)
+        ctx_token = current_tool_event_var.set(event)
+        try:
+            async with lock:
+                return await self._handle_inner(
+                    event, stream_delta_cb=stream_delta_cb, preapproved_tools=preapproved_tools
+                )
+        finally:
+            current_tool_event_var.reset(ctx_token)
 
-    async def _handle_inner(self, event: EventEnvelope, *, stream_delta_cb: Any = None) -> TurnResult:
+    async def _handle_inner(
+        self,
+        event: EventEnvelope,
+        *,
+        stream_delta_cb: Any = None,
+        preapproved_tools: list[dict[str, Any]] | None = None,
+    ) -> TurnResult:
         started = time.perf_counter()
         metrics.counter("agent.turns").inc(event.channel.value)
         session = self._get_or_create_session(event.channel, event.chat_id)
@@ -276,14 +302,67 @@ class AgentRuntime:
                 stream_delta_cb = None
             with metrics.timed("agent.complete"):
                 if self.tools is not None:
-                    reply_text, _tool_results = await run_tool_loop(
-                        initial_prompt=prompt,
-                        tool_block=extra_system,
-                        tools=self.tools,
-                        complete_fn=_call_once,
-                        max_rounds=self.max_tool_rounds,
-                        allowed_tools=self.allowed_tools,
+                    exec_ctx = ToolExecutionContext(
+                        sender_id=event.sender_id,
+                        chat_id=event.chat_id,
+                        channel=event.channel.value,
+                        event_id=event.event_id,
                     )
+                    pre_results = None
+                    if preapproved_tools and self.tool_governor is not None:
+                        pre_results = []
+                        for item in preapproved_tools[:4]:
+                            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                                continue
+                            pres = await self.tool_governor.execute_preapproved(
+                                self.tools,
+                                item["name"],
+                                item.get("arguments") if isinstance(item.get("arguments"), dict) else {},
+                                expected_fingerprint=str(item.get("fingerprint", "")),
+                                context=exec_ctx,
+                            )
+                            pre_results.append(pres)
+                        metrics.counter("agent.tool_preapproved_executed").inc(by=len(pre_results))
+                        self._repo.append_audit(
+                            "agent.preapproved_tools_executed",
+                            actor=event.sender_id,
+                            detail=f"results={[(r.name, r.ok, r.status) for r in pre_results]}",
+                            trace_id=current_trace_id() or event.trace_id,
+                        )
+                    try:
+                        reply_text, _tool_results = await run_tool_loop(
+                            initial_prompt=prompt,
+                            tool_block=extra_system,
+                            tools=self.tools,
+                            complete_fn=_call_once,
+                            max_rounds=self.max_tool_rounds,
+                            allowed_tools=self.allowed_tools,
+                            governor=self.tool_governor,
+                            execution_context=exec_ctx,
+                            initial_tool_results=pre_results,
+                        )
+                    except ToolApprovalPending as pending:
+                        self.fsm.try_transition(session, TransitionEvent.TOOL_REQUESTED)
+                        self.fsm.try_transition(session, TransitionEvent.GENERATION_FINISHED)
+                        self._repo.save_session(session)
+                        self._repo.append_audit(
+                            "agent.tool_approval_pending",
+                            actor=event.sender_id,
+                            detail=f"tool={pending.tool_name} req={pending.request.get('request_id', '')[:12]}",
+                            trace_id=current_trace_id() or event.trace_id,
+                        )
+                        metrics.counter("agent.tool_approval_pending").inc(pending.tool_name)
+                        logger.info("tool_approval_pending", extra={
+                            "tool": pending.tool_name, "chat": event.chat_id,
+                            "request_id": pending.request.get("request_id", ""),
+                        })
+                        return TurnResult(
+                            reply=pending.message,
+                            session_id=session.session_id,
+                            provider="tool-governance",
+                            elapsed_seconds=time.perf_counter() - started,
+                            handled_by="tool_approval_pending",
+                        )
                 else:
                     reply_text = await _call_once(prompt)
 

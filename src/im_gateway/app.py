@@ -34,7 +34,9 @@ from im_gateway.agent.persona import PersonaRegistry
 from im_gateway.agent.profiles import ProfileRegistry
 from im_gateway.agent.provider import HeadlessAgentProvider
 from im_gateway.agent.runtime import AgentRuntime
-from im_gateway.agent.tools import build_default_tools
+from im_gateway.agent.slash import parse_remind_when
+from im_gateway.agent.tool_governance import ToolGovernor, tool_fingerprint
+from im_gateway.agent.tools import build_default_tools, current_tool_event_var
 from im_gateway.config.keyring import EnvelopeCipher, StaticKeyProvider
 from im_gateway.config.loader import load_settings
 from im_gateway.config.redaction import Redactor
@@ -208,11 +210,62 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     memory_manager = MemoryManager(memory_repo) if memory_repo is not None else None
     budget_guard = BudgetGuard(usage_repo) if usage_repo is not None else None
     personas = PersonaRegistry()
-    tools = build_default_tools() if cfg.enable_agent_tools else None
+
+    def _tool_memory_search(query: str, context: Any = None) -> list[dict[str, Any]]:
+        """Recall memories strictly scoped to the authenticated sender_id.
+
+        Never accepts a user/subject id from model arguments — prevents the LLM
+        from being talked into reading another user's private memory.
+        """
+        if memory_manager is None:
+            return []
+        sender_id = (context.sender_id or "") if context is not None else ""
+        if not sender_id:
+            raise PermissionError("memory_search 需要已认证的用户身份上下文")
+        hits = memory_manager.recall(scope="user", subject_id=sender_id, query=query, top_k=5)
+        return [{"kind": h.kind, "content": h.content} for h in hits]
+
+    def _tool_create_reminder(when: str, text: str, context: Any = None) -> dict[str, Any]:
+        chat_id = (context.chat_id or "") if context is not None else ""
+        sender_id = (context.sender_id or "") if context is not None else ""
+        if not chat_id or not sender_id:
+            raise PermissionError("create_reminder 需要当前会话与用户身份上下文")
+        run_at, repeat_seconds = parse_remind_when(when)
+        channel_val = (context.channel or ChannelType.FEISHU.value) if context is not None else ChannelType.FEISHU.value
+        target_id = chat_id if chat_id.startswith("oc_") else sender_id
+        rid = uuid.uuid4().hex
+        reminder_repo.create(
+            reminder_id=rid, channel=channel_val, chat_id=chat_id, target_id=target_id,
+            text=text, run_at=run_at, repeat_seconds=repeat_seconds, created_by=sender_id,
+        )
+        return {
+            "reminder_id": rid[:12], "text": text, "run_at": run_at.isoformat(),
+            "repeat_seconds": repeat_seconds, "message": f"已设置提醒：{text}（{run_at.isoformat()}）",
+        }
+
+    tool_governor: ToolGovernor | None = None
+    tools = None
+    if cfg.enable_agent_tools:
+        tools = build_default_tools(
+            memory_search_fn=_tool_memory_search,
+            reminder_fn=_tool_create_reminder,
+            allowed_http_hosts=tuple(cfg.tool_allowed_http_hosts),
+        )
+        tool_governor = ToolGovernor(
+            granted_permissions=set(cfg.tool_granted_permissions) if cfg.tool_granted_permissions else None,
+            medium_policy=cfg.tool_medium_risk_policy,
+            high_policy=cfg.tool_high_risk_policy,
+            require_approval_tools=cfg.tool_require_approval,
+            max_total_calls=cfg.tool_max_total_calls,
+            deduplicate=cfg.tool_deduplicate_calls,
+            scan_outputs=cfg.tool_scan_outputs_for_injection,
+            output_block_score=cfg.tool_output_block_score,
+        )
     runtime = AgentRuntime(
         provider=provider, repo=repo, settings=cfg, personas=personas,
         orchestrator=orchestrator, memory_manager=memory_manager,
         tool_registry=tools, budget_guard=budget_guard, reminder_repo=reminder_repo,
+        max_tool_rounds=cfg.tool_max_rounds, tool_governor=tool_governor,
     )
 
     # ---- Channels, rate limit & rules -----------------------------------
@@ -373,6 +426,61 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         audit_chain=audit_chain, default_ttl_seconds=cfg.approval_ttl_seconds,
         approver_ids=cfg.approval_approver_ids, extra_patterns=cfg.approval_extra_patterns,
     )
+
+    if tool_governor is not None:
+        tool_governor.threat_scanner = threat
+
+        async def _tool_governance_event(event_name: str, payload: dict[str, Any]) -> None:
+            tool_label = str(payload.get("tool", ""))
+            metrics.counter(f"agent.{event_name}").inc(tool_label)
+            if event_name in (
+                "tool.output_filtered", "tool.permission_denied",
+                "tool.risk_denied", "tool.fingerprint_mismatch",
+            ) and audit_chain is not None:
+                try:
+                    audit_chain.append(
+                        event=f"security.{event_name}", actor="agent-tool", action="tool_call",
+                        resource=tool_label, outcome="deny", detail=payload,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("tool_audit_failed", extra={"error": str(exc)})
+
+        async def _tool_approval_handler(
+            tool_name: str, arguments: dict[str, Any], reason: str, ctx: Any = None
+        ) -> dict[str, Any]:
+            ev = current_tool_event_var.get()
+            if ev is None:
+                return {"decision": "deny", "reason": "缺少当前会话上下文，无法发起工具审批"}
+            pending_tool = {
+                "name": tool_name,
+                "arguments": dict(arguments) if isinstance(arguments, dict) else {},
+                "fingerprint": tool_fingerprint(tool_name, arguments if isinstance(arguments, dict) else {}),
+            }
+            # EventEnvelope.metadata is dict[str, str]; persist grant as JSON string
+            ev_for_req = ev.model_copy(update={
+                "metadata": {**dict(ev.metadata), "pending_tool_json": json.dumps(pending_tool, ensure_ascii=False)}
+            })
+            summary = f"{tool_name} {json.dumps(arguments, ensure_ascii=False, default=str)}"
+            req = approval_service.create_request(
+                ev_for_req, kind="tool_call",
+                risk_reason=f"Agent 请求调用工具 {tool_name}（{reason}）",
+                summary_override=summary,
+            )
+            fa = adapters.get(ChannelType.FEISHU)
+            if isinstance(fa, FeishuClient):
+                try:
+                    sent_card_id = await asyncio.wait_for(
+                        fa.send_card(ev.chat_id, approval_service.build_card(req)), timeout=5.0
+                    )
+                    if sent_card_id:
+                        approval_service.store.set_card_message_id(req["request_id"], sent_card_id)
+                except Exception as exc:  # noqa: BLE001 - card delivery is best effort; text notice follows
+                    logger.warning("tool_approval_card_send_failed", extra={"error": str(exc)})
+            metrics.counter("security.tool_approval_created").inc(tool_name)
+            return {"decision": "pending", "reason": reason, "request": req}
+
+        tool_governor.approval_handler = _tool_approval_handler
+        tool_governor.on_event = _tool_governance_event
     cron_store: CronJobStore | None = CronJobStore(repo)
     cron_runner: CronRunner | None = None
     abac_engine = ABACEngine()
@@ -468,12 +576,25 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
         # 2. Approved execution token verification (single-use HMAC bound to chat)
         already_approved = False
+        preapproved_tools: list[dict[str, Any]] = []
         if approval_service is not None and event.metadata.get("approval_id"):
             ok_token, msg_token, _rid = approval_service.verify_execution_envelope(event)
             if not ok_token:
                 await _deliver_reply(adapters, repo, event, f"审批校验未通过：{msg_token}")
                 return
             already_approved = True
+            # Extract tool-call grants ONLY from the server-side approval row after
+            # HMAC + chat binding + single-use consumption have all succeeded.
+            req_row = approval_service.store.get(_rid)
+            if req_row is not None and req_row.get("kind") == "tool_call":
+                try:
+                    payload_data = json.loads(req_row.get("payload_json") or "{}")
+                    raw_pt = (payload_data.get("metadata") or {}).get("pending_tool_json")
+                    pt = json.loads(raw_pt) if isinstance(raw_pt, str) else None
+                    if isinstance(pt, dict) and isinstance(pt.get("name"), str):
+                        preapproved_tools.append(pt)
+                except json.JSONDecodeError:
+                    pass
 
         # 3. Policy & threat checks
         pd = policy_engine.evaluate(event)
@@ -613,7 +734,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 started_card = await card_sess.start()
                 with tracer.span("agent.turn.stream", kind="internal", trace_id=tid, attributes={"channel": event.channel.value, "profile": prof_obj.name}):
                     try:
-                        turn = await runtime.handle(event, stream_delta_cb=card_sess.on_delta if started_card else None)
+                        turn = await runtime.handle(
+                            event,
+                            stream_delta_cb=card_sess.on_delta if started_card else None,
+                            preapproved_tools=preapproved_tools or None,
+                        )
                         scan = threat.scan_outbound(turn.reply, mask_pii=cfg.enable_pii_outbound_mask)
                         final_text = scan.sanitized_text
                         footer = f"profile={turn.provider} · {turn.elapsed_seconds:.1f}s" + (" · 已降级" if turn.fell_back else "")
@@ -640,7 +765,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                         return
 
             with tracer.span("agent.turn", kind="internal", trace_id=tid, attributes={"channel": event.channel.value, "profile": orchestrator.default_profile}):
-                turn = await runtime.handle(event)
+                turn = await runtime.handle(event, preapproved_tools=preapproved_tools or None)
             reply = turn.reply
             post_payload = await hook_bus.run("post_agent_reply", {"reply": reply, "user_text": event.text, "event_id": event.event_id})
             if isinstance(post_payload.get("reply"), str):

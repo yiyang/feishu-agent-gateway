@@ -305,6 +305,11 @@ def create_admin_router(
     async def list_agents() -> dict[str, Any]:
         return service.list_agents()
 
+    @router.get(f"{api_prefix}/tools")
+    @guarded("agents:read")
+    async def list_tools() -> dict[str, Any]:
+        return service.list_tools()
+
     @router.post(f"{api_prefix}/agents/switch")
     @guarded("agents:write")
     async def switch_profile(body: ProfileSwitchRequest, _principal: Principal = Depends(guard.require(None))) -> dict[str, Any]:

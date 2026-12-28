@@ -702,6 +702,33 @@ class AdminService:
     # ==================================================================
     # Agents, profiles & routing rules
     # ==================================================================
+    def list_tools(self) -> dict[str, Any]:
+        """List registered gateway tools with risk/permission metadata and governor policy."""
+        runtime = self.ctx.runtime
+        registry = getattr(runtime, "tools", None) if runtime is not None else None
+        governor = getattr(runtime, "tool_governor", None) if runtime is not None else None
+        items: list[dict[str, Any]] = []
+        if registry is not None:
+            for name in registry.names():
+                spec = registry.get(name)
+                if spec is None:
+                    continue
+                items.append({
+                    "name": spec.name,
+                    "description": spec.description,
+                    "permission": spec.permission,
+                    "risk_level": spec.risk_level,
+                    "timeout_seconds": spec.timeout_seconds,
+                    "max_result_chars": spec.max_result_chars,
+                    "policy": governor.policy_for(spec) if governor is not None else "ungoverned",
+                })
+        return {
+            "enabled": registry is not None,
+            "governance_enabled": governor is not None,
+            "policy": governor.describe_policy() if governor is not None else None,
+            "items": items,
+        }
+
     def list_agents(self) -> dict[str, Any]:
         default_profile = self.ctx.orchestrator.default_profile if self.ctx.orchestrator else self.ctx.settings.agent_provider
         fallback_chain = list(self.ctx.orchestrator.fallback_chain) if self.ctx.orchestrator else []

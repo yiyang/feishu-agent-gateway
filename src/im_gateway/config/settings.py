@@ -123,6 +123,16 @@ class Settings(BaseSettings):
     agent_fallback_chain: list[str] = Field(default_factory=list)
     enable_builtin_plugins: bool = True
     enable_agent_tools: bool = False
+    tool_allowed_http_hosts: list[str] = Field(default_factory=list)
+    tool_granted_permissions: list[str] = Field(default_factory=list)
+    tool_medium_risk_policy: Literal["allow", "approve", "deny"] = "allow"
+    tool_high_risk_policy: Literal["allow", "approve", "deny"] = "approve"
+    tool_require_approval: list[str] = Field(default_factory=list)
+    tool_max_total_calls: int = Field(default=8, ge=1, le=50)
+    tool_max_rounds: int = Field(default=3, ge=1, le=10)
+    tool_deduplicate_calls: bool = True
+    tool_scan_outputs_for_injection: bool = True
+    tool_output_block_score: float = Field(default=2.5, ge=1.0, le=20.0)
     plugin_sandbox_mode: Literal["inprocess", "subprocess", "off"] = "inprocess"
     worker_count: int = Field(default=4, ge=1, le=128)
     alert_webhook_url: str = ""

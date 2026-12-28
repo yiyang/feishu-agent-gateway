@@ -238,6 +238,7 @@ class ApprovalService:
         kind: str = "command",
         risk_reason: str = "",
         ttl_seconds: int | None = None,
+        summary_override: str | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(UTC)
         ttl = int(ttl_seconds or self.default_ttl_seconds)
@@ -248,7 +249,7 @@ class ApprovalService:
             "chat_id": event.chat_id,
             "requester_id": event.sender_id,
             "kind": kind,
-            "summary": event.text[:1000],
+            "summary": (summary_override if summary_override is not None else event.text)[:1000],
             "payload_json": json.dumps(
                 {"text": event.text, "risk_reason": risk_reason, "raw_content": event.raw_content, "requester_id": event.sender_id, "metadata": dict(event.metadata)},
                 ensure_ascii=False, default=str,
@@ -293,12 +294,13 @@ class ApprovalService:
                 "tag": "div",
                 "text": {"tag": "lark_md", "content": f"**当前状态**：{status_label}　**操作人**：`{req.get('decided_by', '')}`　{req.get('decision_reason', '')}"},
             })
+        kind_title = "Agent 工具调用审批" if req.get("kind") == "tool_call" else "高危操作人工审批"
         return {
             "schema": "2.0",
             "config": {"wide_screen_mode": True},
             "header": {
                 "template": "orange" if req["status"] == "pending" else ("green" if req["status"] == "approved" else "grey"),
-                "title": {"tag": "plain_text", "content": f"{status_label} · 高危操作人工审批"},
+                "title": {"tag": "plain_text", "content": f"{status_label} · {kind_title}"},
             },
             "elements": elements,
         }

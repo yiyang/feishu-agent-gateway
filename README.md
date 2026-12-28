@@ -16,6 +16,7 @@
 - **人机审批闭环（HITL）**：高危命令正则拦截 → 飞书审批卡片按钮 / `/approve` 斜杠 / Admin API 三路决策（CAS 防并发重批 + 审批人白名单）→ HMAC 签名绑定会话的单次消费令牌重入队列，恰好执行一次。
 - **Cron 持久化调度与数据级 ABAC**：支持时区/DST、5/6 字段、英文别名与 Vixie 日/周并集语义的 cron 解析；misfire/overlap 策略、运行历史与连续失败自动停用；ABAC 递归条件树、`value_from` 属主比对、CIDR 与跨夜时段窗口接入会话/消息/合规接口。
 - **多模态附件与文档理解管线**：飞书文件/图片/富文本内嵌图片与文件、Slack 文件自动下载与 CAS 存储；安全解析 DOCX（标题/列表/表格）、XLSX（多工作表/共享字符串/公式/稀疏列）、PPTX（页序排序）、PDF（`pypdf` 主引擎 + ASCII85/Flate 纯 Python 兜底）、GB18030/BOM 文本、HTML/CSV/JSON/代码；防 zip 炸弹/XXE/路径穿越/加密文件/SSRF；附件正文提示词注入拦截时正文与本地路径双重隔离；自动向具备读文件能力的 headless CLI 下发本地图片/提取文本路径，并可选接入视觉模型描述。
+- **Agent 工具治理与工具级 HITL**：全后端通用的 JSON 工具协议 + 权限白名单/自定义权限检查、三级风险策略（`allow`/`approve`/`deny`，无审批通道 fail-closed）、同轮参数指纹幂等去重与每轮调用预算、跨用户记忆检索身份隔离；高风险工具暂停当轮并经审批单 + HMAC 单次令牌重放**确定性恰好执行一次**（绑定参数指纹防篡改）；工具输出防间接提示词注入（收紧分数线拦截 + `<tool_output untrusted>` 标签转义隔离）；上下文摘要按真实 token 二分截断、历史超长消息跳过不饿死旧小消息、滚动压缩按 user 边界对齐并带迟滞。
 
 ## 架构图
 
@@ -153,3 +154,4 @@ make bench
 - [可观测性指南](docs/observability.md)
 - [高级自动化：流式卡片、人机审批、Cron 与 ABAC](docs/advanced-automation.md)
 - [附件与多模态文档理解](docs/attachments-and-documents.md)
+- [Agent 工具治理与上下文预算](docs/tool-governance-and-context.md)

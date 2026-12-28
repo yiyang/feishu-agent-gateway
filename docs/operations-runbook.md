@@ -138,3 +138,11 @@ Prometheus 告警规则位于 `deploy/prometheus/alerts.yml`（实例宕机、�
   - 密码保护的 Office/PDF：返回明确的中文提示要求用户解密后再发，不会以乱码内容污染上下文。
 - **磁盘配额与清理**：媒体 blob 存于 `data/media`（内容寻址去重），达到 `IMGW_ATTACHMENT_STORAGE_QUOTA_MB` 时会自动清理过期文件；也可手动清理较久未访问的文件而无需停服。合规主体擦除（`erase_subject`）会在删除附件元数据后同步删除不再被其他记录引用的原始 blob 与提取文本 sidecar。
 - **多副本文件预览**：模型读取附件发生在领取任务的 worker Pod 本地，天然一致；若 Admin API 跨 Pod 预览看不到 `extracted_text_preview`，为 `data/media` 挂载 RWX 共享卷即可。详见 `docs/attachments-and-documents.md`。
+
+## 7. 工具调用与工具级审批排障
+
+- **开启 `IMGW_ENABLE_AGENT_TOOLS=true` 后模型从不调用工具**：先用 `im-gateway tools list` 确认工具目录与策略；若后端本身具备强文件/命令能力且习惯输出纯文本，可在 `IMGW_TOOL_REQUIRE_APPROVAL` 或 `agent_profiles` 检查 prompt 兼容性。用 `GET /admin/api/v1/tools` 核对运行中实际注册的工具（`memory_search` 需要记忆仓储；`create_reminder` 需要提醒仓储；`http_fetch` 需要配置 `IMGW_TOOL_ALLOWED_HTTP_HOSTS`）。
+- **工具调用返回“需要人工审批，但未配置审批服务”**：仅出现在绕开 `build_app` 手工组装 `ToolGovernor` 而未注入 `approval_handler` 的场景；标准网关装配始终已接线 `ApprovalService`。
+- **审批通过后工具没有重复执行（符合预期）**：审批重放 envelope 的 HMAC 令牌只能被 `consume_once` 消费一次。重放执行日志可在审计链查 `agent.preapproved_tools_executed` 与 `agent.tool_approval_pending`；重复重放同一 envelope 会被投递“审批单已被消费”提示，不会再创建第二条提醒。
+- **工具结果返回“触发安全策略（疑似间接提示词注入）已拦截”**：`status=filtered`，说明工具抓取的网页/外部文本命中了指令覆盖/外泄/越狱特征（分数线 `IMGW_TOOL_OUTPUT_BLOCK_SCORE`，默认 2.5，比用户入站消息更严格）。可审计链事件 `security.tool.output_filtered` 查看工具名与命中信号，不建议对不可信网页源放宽该阈值。
+- **用户工具权限被拒（`status=denied`）**：检查 `IMGW_TOOL_GRANTED_PERMISSIONS` 是否遗漏对应权限点（支持 `tool:*` 通配），以及模型是否尝试在无用户身份上下文（如 cron 无人会话）中调用 `memory_search`。

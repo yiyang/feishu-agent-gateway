@@ -20,6 +20,42 @@ class BudgetPlan:
     summary_tokens: int = 0
     history_tokens: int = 0
     dropped_messages: int = 0
+    truncated_messages: int = 0
+
+
+def truncate_to_tokens(text: str, max_tokens: int, *, keep_tail: bool = False, marker: str = "…") -> str:
+    """Trim text to fit a real ``estimate_tokens`` budget via binary search.
+
+    Unlike ``text[:tokens * 2]`` slicing (which over-allocates CJK text by up to
+    2x), this respects the estimator directly and never returns over-budget text.
+    ``keep_tail=True`` preserves the most recent lines/characters (for summaries).
+    """
+    if max_tokens <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= max_tokens:
+        return text
+
+    def _render(n: int) -> str:
+        if n <= 0:
+            return ""
+        piece = text[-n:] if keep_tail else text[:n]
+        return (piece + marker) if not keep_tail else (marker + piece)
+
+    lo, hi = 0, len(text)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = _render(mid)
+        if estimate_tokens(cand) <= max_tokens:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    # Linear guard against non-strict monotonicity edge cases of token estimator
+    while best and estimate_tokens(best) > max_tokens:
+        n = max(0, len(best) - max(4, len(best) // 10))
+        best = _render(n)
+    return best
 
 
 @dataclass
@@ -80,28 +116,35 @@ class ContextManager:
                 scope="user", subject_id=sid, query=user_text, top_k=6
             )
             mem_block = self.memory_manager.format_context_block(hits)
-            mem_tokens = min(estimate_tokens(mem_block), int(budget * 0.15))
-            if mem_tokens < estimate_tokens(mem_block) and mem_block:
-                mem_block = mem_block[: max(200, mem_tokens * 2)]
-                mem_tokens = estimate_tokens(mem_block)
+            mem_cap = max(60, int(budget * 0.15))
+            mem_block = truncate_to_tokens(mem_block, mem_cap)
+            mem_tokens = estimate_tokens(mem_block)
         plan.memory_tokens = mem_tokens
         remaining -= mem_tokens
 
-        # 2. Rolling summary
+        # 2. Rolling summary (token-accurate budget, keep most recent summary lines)
         summary = session.context.summary
-        sum_tokens = min(estimate_tokens(summary), int(budget * 0.15)) if summary else 0
+        sum_cap = max(60, int(budget * 0.15))
+        if summary and estimate_tokens(summary) > sum_cap:
+            summary = truncate_to_tokens(summary, sum_cap, keep_tail=True)
+        sum_tokens = estimate_tokens(summary) if summary else 0
         plan.summary_tokens = sum_tokens
         remaining -= sum_tokens
 
         # 3. User turn
         user_block = f"用户：{user_text}"
         user_tokens = estimate_tokens(user_block)
-        remaining -= user_tokens
+        remaining = max(0, remaining - user_tokens)
 
-        # 4. Recent history (most recent turns first)
+        # 4. Recent history (most recent turns first). A single oversized message
+        # must NOT abort scanning of all older smaller messages: skip what cannot
+        # fit, and include at most one token-truncated message from the newest turn.
         history = session.messages[-self.history_keep_turns * 2 :]
         chosen: list[ChatMessage] = []
+        chosen_texts: list[str] = []
         hist_tokens = 0
+        truncated_count = 0
+
         def _text_of(m: Any) -> str:
             if hasattr(m, "plain_text"):
                 return str(m.plain_text)
@@ -113,30 +156,39 @@ class ContextManager:
             label = "用户" if role == "user" else "助手"
             line = f"{label}：{content}"
             t = estimate_tokens(line)
-            if hist_tokens + t <= remaining:
+            if hist_tokens + t + 2 <= remaining:
                 chosen.append(msg)
+                chosen_texts.append(line)
                 hist_tokens += t + 2
-            else:
-                break
+                continue
+            avail = remaining - hist_tokens - 4
+            if truncated_count == 0 and not chosen and avail >= 80:
+                trimmed = truncate_to_tokens(content, avail, keep_tail=False, marker="…[截断]")
+                new_line = f"{label}：{trimmed}"
+                nt = estimate_tokens(new_line)
+                if trimmed and nt + hist_tokens <= remaining:
+                    proxy = ChatMessage.from_text(
+                        str(getattr(msg, "message_id", "") or "trimmed"), role, trimmed
+                    )
+                    chosen.append(proxy)
+                    chosen_texts.append(new_line)
+                    hist_tokens += nt + 2
+                    truncated_count += 1
+            # Continue scanning older messages rather than breaking out early
+
         chosen.reverse()
+        chosen_texts.reverse()
         plan.history_tokens = hist_tokens
         plan.dropped_messages = len(history) - len(chosen)
+        plan.truncated_messages = truncated_count
 
         parts: list[str] = [system_block]
         if mem_block:
             parts.append(mem_block)
         if summary:
-            # Trim summary text proportionally if estimated tokens exceeded cap
-            if estimate_tokens(summary) > sum_tokens and sum_tokens > 50:
-                summary = summary[: sum_tokens * 2]
             parts.append(f"前文摘要：\n{summary}")
-        if chosen:
-            lines = []
-            for m in chosen:
-                role = str(getattr(m, "role", "user"))
-                content = _text_of(m)
-                lines.append(("用户：" if role == "user" else "助手：") + content)
-            parts.append("近期对话：\n" + "\n".join(lines))
+        if chosen_texts:
+            parts.append("近期对话：\n" + "\n".join(chosen_texts))
         parts.append(user_block)
         parts.append("请回复：")
 
@@ -151,7 +203,25 @@ class ContextManager:
         """
         if len(session.messages) < threshold_messages:
             return False
-        cutoff = max(1, len(session.messages) - self.history_keep_turns)
+        # Hysteresis: retain at most 75% of the trigger threshold (and within the
+        # history_keep_turns window) so compaction does not re-trigger every turn.
+        keep_messages = min(max(2, self.history_keep_turns * 2), max(2, int(threshold_messages * 0.75)))
+        cutoff = max(1, len(session.messages) - keep_messages)
+        # Align cutoff forward to a user message so the retained window never
+        # starts with an orphaned assistant reply. If that would fold everything,
+        # fall back to the last user message boundary (leaving at least 1 message).
+        n = len(session.messages)
+        probe = cutoff
+        while probe < n - 1 and str(getattr(session.messages[probe], "role", "")) != "user":
+            probe += 1
+        if probe < n - 1:
+            cutoff = probe
+        elif str(getattr(session.messages[cutoff], "role", "")) != "user":
+            last_user = max(
+                (i for i in range(1, n - 1) if str(getattr(session.messages[i], "role", "")) == "user"),
+                default=1,
+            )
+            cutoff = last_user
         old = session.messages[:cutoff]
         session.messages = session.messages[cutoff:]
 
@@ -169,9 +239,13 @@ class ContextManager:
 
         prior = session.context.summary + "\n" if session.context.summary else ""
         merged = prior + "\n".join(bullets[-24:])
-        # Bound summary size
-        if estimate_tokens(merged) > int(self.max_tokens * 0.12):
-            merged = merged[-int(self.max_tokens * 0.25):]
+        # Bound summary by real token budget (not char slice), keeping recent lines
+        sum_budget = max(200, int(self.max_tokens * 0.12))
+        merged = truncate_to_tokens(merged, sum_budget, keep_tail=True)
+        if merged.startswith("…") and "\n" in merged[1:]:
+            nl = merged.find("\n", 1)
+            if nl <= len(merged) // 2:
+                merged = "…\n" + merged[nl + 1:]
         session.context.summary = merged.strip()
         session.touch()
         return True

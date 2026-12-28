@@ -154,5 +154,6 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 | `POST /admin/api/v1/cron/jobs/{id}/run` | `cron:write` | 立即同步执行一次并记录 `cron_job_runs` |
 | `GET` / `PUT /admin/api/v1/abac/rules` | `abac:read` / `abac:write` | 读取/热更新 ABAC 策略（非法规则自动回滚） |
 | `POST /admin/api/v1/abac/test` | `abac:read` | 模拟一次 ABAC 判定并返回命中规则解释 |
+| `GET /admin/api/v1/tools` | `agents:read` | 查看已注册网关工具、风险等级、权限点与当前治理策略（`allow`/`approve`/`deny`）及治理器配置 |
 
 此外 `GET /sessions`、`GET /sessions/{channel}/{chat_id}`、`GET /messages`、`POST /compliance/export` 在传入非 bootstrap 调用方时会自动应用当前 ABAC 引擎进行行级过滤或 403 拒绝。详见 [高级自动化](advanced-automation.md)。

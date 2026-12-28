@@ -51,7 +51,7 @@ im-gateway 是一个自包含的多渠道 IM → AI Agent 网关。它不绑定�
 | 包 | 关键模块 | 职责 |
 | --- | --- | --- |
 | `app.py` | `build_app` / `GatewayContainer` | 组装全部组件、lifespan 启停、挂载 webhook 与健康/指标路由 |
-| `agent/` | `profiles.py`, `provider.py`, `orchestrator.py`, `runtime.py`, `memory.py`, `tokenizer.py` | Profile 注册表、子进程驱动、降级链与熔断、运行时记忆/预算/FSM、BM25+哈希向量召回 |
+| `agent/` | `profiles.py`, `provider.py`, `orchestrator.py`, `runtime.py`, `memory.py`, `tokenizer.py`, `tools.py`, `tool_governance.py`, `context.py` | Profile 注册表、子进程驱动、降级链与熔断、运行时记忆/预算/FSM、BM25+哈希向量召回、网关级工具协议与权限/风险/HITL 审批/去重/输出防注入治理、token 精确预算与滚动压缩 |
 | `gateway/` | `worker.py`, `rules.py`, `ratelimit.py`, `replay.py`, `circuit.py`, `ingress.py`, `scheduler.py` | 持久队列 worker、路由规则、令牌桶限流、死信/归档重放、熔断器、提醒调度 |
 | `im/` | `feishu/`, `wecom/`, `dingtalk/`, `slack/` | 各平台签名/加解密/消息解析/回复投递与分段 |
 | `media/` | `attachments.py`, `documents.py`, `storage.py`, `pipeline.py`, `image.py`, `transcode.py`, `asr.py`, `tts.py` | 附件发现与跨端下载（SSRF 防护）、OOXML/PDF/文本/HTML/CSV 安全解析、CAS 媒体配额与 TTL、图片缩放、语音转写与合成 |
@@ -89,7 +89,7 @@ claim (BEGIN IMMEDIATE, status='processing', lease_until=now+lease_seconds)
     - `instr(` → `strpos(`；内层 `COMMIT`/`ROLLBACK`/PRAGMA 映射为 no-op（事务边界统一由连接上下文管理）。
   - **行与游标兼容**：`PGRow` 继承 `dict` 同时支持列名与整数/切片索引（兼容 `.fetchone()[0]` 计数写法）；`lastrowid` 通过同会话 `SELECT lastval()` 回退获取；临时游标析构自动关闭防泄漏；`ROUND(CAST(SUM(cost_usd) AS NUMERIC), 6)` 等数值写法在两种后端语义一致。
   - **队列与重放一致性**：`PGQueueRepository.move_to_dlq` 与 SQLite 实现一致地 `DELETE` 原队列行、仅写入 `dead_letters`，避免重放（`ReplayService.replay_dlq` 沿用原 `event_id`）时因 `ON CONFLICT (event_id) DO NOTHING` 静默丢消息；`ArchiveRepository.record` 按 `rowcount == 1` 返回真实归档去重结果。
-  - **CI 集成门禁**：`.github/workflows/ci.yml` 的 `postgres-integration` job 启动 `postgres:16-alpine` service，执行 `tests/test_postgres_dual_backend.py` 与 `tests/test_attachments_documents.py`（校验 25 张表与 SQLite v5 的表/列/主键零漂移、多线程审计链并发追加、审批 CAS 并发唯一成功、DLQ 重放、合规擦除事务回滚、附件 PG `ILIKE` 检索与文件级擦除、全链路 webhook→PG 队列→Agent→审批→Cron e2e）。本地复现：
+  - **CI 集成门禁**：`.github/workflows/ci.yml` 的 `postgres-integration` job 启动 `postgres:16-alpine` service，执行 `tests/test_postgres_dual_backend.py`、`tests/test_attachments_documents.py` 与 `tests/test_tool_governance.py`（校验 25 张表与 SQLite v5 的表/列/主键零漂移、多线程审计链并发追加、审批 CAS 并发唯一成功、DLQ 重放、合规擦除事务回滚、附件 PG `ILIKE` 检索与文件级擦除、PG 下工具审批令牌单次消费与提醒副作用、全链路 webhook→PG 队列→Agent→审批→Cron e2e）。本地复现：
     `IMGW_TEST_PG_DSN=postgresql://... PYTHONPATH=src pytest tests/test_postgres_dual_backend.py`（未设置 `IMGW_TEST_PG_DSN` 时自动 skip）。
 
 ## 6. 扩展点

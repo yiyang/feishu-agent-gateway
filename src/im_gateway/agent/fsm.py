@@ -68,6 +68,9 @@ _TRANSITIONS: dict[RuntimeState, dict[TransitionEvent, RuntimeState]] = {
     },
     RuntimeState.WAITING_TOOL: {
         TransitionEvent.TOOL_FINISHED: RuntimeState.GENERATING,
+        # External HITL approval pauses the turn and returns session to ACTIVE;
+        # the approved call later resumes via a single-use replay envelope.
+        TransitionEvent.GENERATION_FINISHED: RuntimeState.ACTIVE,
         TransitionEvent.CANCEL_REQUESTED: RuntimeState.CANCELLING,
         TransitionEvent.ERROR_OCCURRED: RuntimeState.ERROR,
     },

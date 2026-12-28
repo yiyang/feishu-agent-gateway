@@ -35,13 +35,14 @@ threat_app = typer.Typer(help="Prompt-injection and outbound secret scanning", n
 approvals_app = typer.Typer(help="Human approval requests inspection and decision", no_args_is_help=True)
 cron_app = typer.Typer(help="Scheduled cron jobs management", no_args_is_help=True)
 attachments_app = typer.Typer(help="Inbound attachment metadata and extracted text", no_args_is_help=True)
+tools_app = typer.Typer(help="Gateway tool catalog and governance policy inspection", no_args_is_help=True)
 
 for _sub, _name in [
     (keyring_app, "keyring"), (secrets_app, "secrets"), (audit_app, "audit"),
     (dlq_app, "dlq"), (sessions_app, "sessions"), (plugins_app, "plugins"),
     (rules_app, "rules"), (policy_app, "policy"), (compliance_app, "compliance"),
     (threat_app, "threat"), (approvals_app, "approvals"), (cron_app, "cron"),
-    (attachments_app, "attachments"),
+    (attachments_app, "attachments"), (tools_app, "tools"),
 ]:
     app.add_typer(_sub, name=_name)
 
@@ -1119,6 +1120,33 @@ def attachments_show(
         _print_json(row)
     finally:
         repo.close()
+
+
+@tools_app.command("list")
+def tools_list(
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Show built-in gateway tools, risk levels, permissions and effective policy from env."""
+    from im_gateway.agent.tool_governance import ToolGovernor
+    from im_gateway.agent.tools import build_default_tools
+
+    cfg = _settings(sqlite_path)
+    reg = build_default_tools(allowed_http_hosts=tuple(cfg.tool_allowed_http_hosts))
+    gov = ToolGovernor(
+        granted_permissions=set(cfg.tool_granted_permissions) if cfg.tool_granted_permissions else None,
+        medium_policy=cfg.tool_medium_risk_policy, high_policy=cfg.tool_high_risk_policy,
+        require_approval_tools=cfg.tool_require_approval, max_total_calls=cfg.tool_max_total_calls,
+        deduplicate=cfg.tool_deduplicate_calls, scan_outputs=cfg.tool_scan_outputs_for_injection,
+        output_block_score=cfg.tool_output_block_score,
+    )
+    items = []
+    for name in reg.names():
+        spec = reg.get(name)
+        items.append({
+            "name": name, "description": spec.description, "permission": spec.permission,
+            "risk_level": spec.risk_level, "policy": gov.policy_for(spec),
+        })
+    _print_json({"enable_agent_tools": cfg.enable_agent_tools, "policy": gov.describe_policy(), "items": items})
 
 
 if __name__ == "__main__":
