@@ -262,21 +262,97 @@ class LocalSummaryPlugin(PluginBase):
 
 
 _MATH_HELPER_MAIN = '''from im_gateway.plugins.sdk import PluginBase
-import ast
-import operator
 
-_BINOPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.Mod: operator.mod, ast.Pow: operator.pow}
-_UNOPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+def _tokenize(expr):
+    tokens, i, n = [], 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in " \\t\\r\\n":
+            i += 1
+            continue
+        if ch.isdigit() or (ch == "." and i + 1 < n and expr[i + 1].isdigit()):
+            j = i
+            while j < n and (expr[j].isdigit() or expr[j] == "."):
+                j += 1
+            if j < n and expr[j] in "eE":
+                j += 1
+                if j < n and expr[j] in "+-":
+                    j += 1
+                while j < n and expr[j].isdigit():
+                    j += 1
+            tokens.append(("num", float(expr[i:j])))
+            i = j
+            continue
+        if ch in "+-*/%()":
+            op = ch
+            if (ch == "*" or ch == "/") and i + 1 < n and expr[i + 1] == ch:
+                op = ch * 2
+                i += 1
+            tokens.append(("op", op))
+            i += 1
+            continue
+        raise ValueError("bad char")
+    return tokens
 
-def _eval(node):
-    if isinstance(node, ast.Expression): return _eval(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool): return node.value
-    if isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
-        r = _eval(node.right)
-        if isinstance(node.op, ast.Pow) and abs(r) > 50: raise ValueError("exponent too large")
-        return _BINOPS[type(node.op)](_eval(node.left), r)
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNOPS: return _UNOPS[type(node.op)](_eval(node.operand))
-    raise ValueError("unsupported expression")
+def _calc(expr):
+    toks = _tokenize(expr)
+    pos = [0]
+    def peek():
+        return toks[pos[0]][1] if pos[0] < len(toks) else None
+    def eat():
+        t = toks[pos[0]][1]
+        pos[0] += 1
+        return t
+    def primary():
+        if peek() == "(":
+            eat()
+            v = expr_add()
+            if peek() != ")":
+                raise ValueError("missing )")
+            eat()
+            return v
+        if pos[0] < len(toks) and toks[pos[0]][0] == "num":
+            return eat()
+        raise ValueError("expected number")
+    def unary():
+        t = peek()
+        if t == "-":
+            eat()
+            return -unary()
+        if t == "+":
+            eat()
+            return unary()
+        return primary()
+    def power():
+        base = unary()
+        if peek() == "**":
+            eat()
+            exp = power()
+            if abs(exp) > 64:
+                raise ValueError("exponent too large")
+            return base ** exp
+        return base
+    def term():
+        v = power()
+        while peek() in ("*", "/", "//", "%"):
+            op = eat()
+            r = power()
+            if op == "*": v = v * r
+            elif op == "/": v = v / r
+            elif op == "//": v = v // r
+            else: v = v % r
+        return v
+    def expr_add():
+        v = term()
+        while peek() in ("+", "-"):
+            op = eat()
+            r = term()
+            v = v + r if op == "+" else v - r
+        return v
+    result = expr_add()
+    if pos[0] != len(toks):
+        raise ValueError("trailing tokens")
+    return result
 
 class MathHelperPlugin(PluginBase):
     @property
@@ -293,12 +369,16 @@ class MathHelperPlugin(PluginBase):
                 t = t[len(p):].strip()
                 break
         expr = t.replace("×", "*").replace("÷", "/").replace("−", "-")
+        if len(expr) > 200:
+            return "算式太长（上限 200 字符）"
         try:
-            val = _eval(ast.parse(expr, mode="eval"))
-            if isinstance(val, float): val = round(val, 8)
+            val = _calc(expr)
+            if isinstance(val, float):
+                if abs(val) > 1e100: raise ValueError("overflow")
+                val = round(val, 8)
             return f"`{t}` = **{val}**"
         except Exception:
-            return "无法识别该算式（支持 + - * / % ** 与括号）"
+            return "无法识别该算式（支持 + - * / // % ** 与括号）"
 '''
 
 
