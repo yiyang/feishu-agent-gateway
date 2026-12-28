@@ -59,6 +59,18 @@ class SQLiteRepository(Repository):
         except Exception:  # queue full
             conn.close()
 
+    from contextlib import contextmanager as _cm
+
+    @_cm
+    def connection(self):
+        """Yield a pooled connection with commit-on-success / rollback-on-error."""
+        conn = self._acquire()
+        try:
+            with conn:
+                yield conn
+        finally:
+            self._release(conn)
+
     def migrate(self) -> None:
         conn = self._acquire()
         try:

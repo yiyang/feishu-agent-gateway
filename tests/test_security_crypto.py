@@ -140,7 +140,7 @@ def test_audit_chain_and_tamper_detection() -> None:
     prev = "0" * 64
     for i in range(5):
         r = {"seq": i + 1, "event": "test", "actor": "u", "ts": f"t{i}"}
-        h = compute_entry_hash(prev, r, key)
+        h = compute_entry_hash(prev, {k: v for k, v in r.items() if k != "seq"}, key)
         rows.append({**r, "prev_hash": prev, "hash": h})
         prev = h
     v = verify_chain(rows, hmac_key=key)

@@ -48,7 +48,7 @@ def verify_chain(
         payload = {
             k: v
             for k, v in row.items()
-            if k not in ("hash", "prev_hash") and v is not None
+            if k not in ("hash", "prev_hash", "seq") and v is not None
         }
         expected = compute_entry_hash(prev, payload, hmac_key)
         if not hmac.compare_digest(str(row.get("hash", "")), expected):
