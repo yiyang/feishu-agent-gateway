@@ -124,6 +124,7 @@ let TIMER = null;
 
 const TABS = [
   ["dashboard", "概览仪表盘"], ["sessions", "会话管理"], ["messages", "消息检索"],
+  ["attachments", "附件与文档"], ["approvals", "审批中心"], ["cron", "定时任务"],
   ["queue", "队列与死信"], ["plugins", "插件与 Hook"], ["agents", "模型与测试台"],
   ["memory", "记忆与提醒"], ["alerts", "告警与健康"], ["rbac", "权限与审计"],
   ["traces", "指标与追踪"], ["config", "配置与合规安全"]
@@ -299,6 +300,67 @@ const VIEWS = {
           <span class="muted">共 ${d.total} 条 · 第 ${page+1} 页</span>
         </div>
         ${table(["ID", "渠道", "Chat ID", "方向", "内容", "时间"], rows)}
+      </div>`);
+  },
+
+  attachments: async () => {
+    const cid = document.getElementById("a-cid")?.value || "";
+    const kind = document.getElementById("a-kind")?.value || "";
+    const st = document.getElementById("a-status")?.value || "";
+    const q = document.getElementById("a-q")?.value || "";
+    const page = Number(document.getElementById("a-page")?.value || 0);
+    const limit = 30, offset = page * limit;
+    const d = await api(`/attachments?chat_id=${encodeURIComponent(cid)}&kind=${encodeURIComponent(kind)}&status=${encodeURIComponent(st)}&search=${encodeURIComponent(q)}&limit=${limit}&offset=${offset}`);
+    const rows = (d.items || []).map(it => `<tr><td>${esc(it.file_name)}</td><td>${esc(it.kind)}</td><td>${(Number(it.size_bytes||0)/1024).toFixed(1)} KB</td><td>${statusBadge(it.status)}</td><td>${it.char_count||0}</td><td class="mono">${esc((it.attachment_id||"").slice(0,10))}</td><td class="muted">${fmtTime(it.created_at)}</td><td><button class="btn sm" onclick="showAttachment('${esc(it.attachment_id)}')">详情</button></td></tr>`);
+    setContent(`
+      <div class="panel"><h3>附件与文档解析记录</h3>
+        <div class="form-row">
+          <input id="a-cid" placeholder="chat_id" value="${esc(cid)}">
+          <select id="a-kind"><option value="">全部类型</option>${["image","pdf","document","spreadsheet","presentation","text","code"].map(k=>`<option value="${k}" ${kind===k?"selected":""}>${k}</option>`).join("")}</select>
+          <select id="a-status"><option value="">全部状态</option>${["ok","partial","blocked","error"].map(s=>`<option value="${s}" ${st===s?"selected":""}>${s}</option>`).join("")}</select>
+          <input id="a-q" placeholder="文件名包含…" value="${esc(q)}">
+          <input type="hidden" id="a-page" value="${page}">
+          <button class="btn primary" onclick="refreshCurrent()">查询</button>
+          <button class="btn" ${page<=0?"disabled":""} onclick="document.getElementById('a-page').value=${Math.max(0,page-1)};refreshCurrent()">上一页</button>
+          <button class="btn" ${d.has_more?"":"disabled"} onclick="document.getElementById('a-page').value=${page+1};refreshCurrent()">下一页</button>
+          <span class="muted">共 ${d.total||0} 条</span>
+        </div>
+        ${table(["文件名", "类型", "大小", "状态", "提取字符", "ID 前缀", "时间", "操作"], rows)}
+      </div>`);
+  },
+
+  approvals: async () => {
+    const st = document.getElementById("ap-status")?.value ?? "pending";
+    const d = await api(`/approvals?status=${encodeURIComponent(st)}&limit=50`);
+    const rows = (d.items || []).map(r => `<tr><td class="mono">${esc((r.request_id||"").slice(0,8))}</td><td>${statusBadge(r.status)}</td><td>${esc(r.kind)}</td><td>${esc((r.summary||"").slice(0,60))}</td><td class="mono">${esc(r.chat_id)}</td><td class="muted">${fmtTime(r.created_at)}</td><td>${r.status==="pending"?`<button class="btn primary sm" onclick="decideApproval('${esc(r.request_id)}','approve')">批准</button> <button class="btn danger sm" onclick="decideApproval('${esc(r.request_id)}','reject')">拒绝</button>`:`<span class="muted">${esc(r.decided_by||"-")}</span>`}</td></tr>`);
+    setContent(`
+      <div class="panel"><h3>人机审批单据 ${d.enabled===false?'<span class="badge warn">未启用</span>':''}</h3>
+        <div class="form-row">
+          <select id="ap-status" onchange="refreshCurrent()"><option value="pending" ${st==="pending"?"selected":""}>待审批 pending</option><option value="approved" ${st==="approved"?"selected":""}>已批准 approved</option><option value="rejected" ${st==="rejected"?"selected":""}>已拒绝 rejected</option><option value="expired" ${st==="expired"?"selected":""}>已过期 expired</option><option value="" ${st===""?"selected":""}>全部状态</option></select>
+          <button class="btn sm" onclick="refreshCurrent()">刷新</button>
+          <span class="muted">批准后自动重入队执行（单次 HMAC 令牌保护）</span>
+        </div>
+        ${table(["单号", "状态", "类型", "摘要", "会话", "创建时间", "操作"], rows)}
+      </div>`);
+  },
+
+  cron: async () => {
+    const d = await api("/cron/jobs");
+    const running = new Set(d.running_job_ids || []);
+    const rows = (d.items || []).map(j => `<tr><td>${esc(j.name)}</td><td class="mono">${esc(j.cron_expr)}</td><td>${esc(j.timezone)}</td><td>${j.enabled?statusBadge("enabled"):statusBadge("paused")}${running.has(j.job_id)?' <span class="badge info">执行中</span>':''}</td><td class="muted">${fmtTime(j.next_run_at)}</td><td>${statusBadge(j.last_status||"pending")}</td><td><button class="btn sm" onclick="toggleCronJob('${esc(j.job_id)}', ${j.enabled?"false":"true"})">${j.enabled?"停用":"启用"}</button> <button class="btn primary sm" onclick="runCronNow('${esc(j.job_id)}')">立即执行</button> <button class="btn sm" onclick="showCronRuns('${esc(j.job_id)}')">历史</button> <button class="btn danger sm" onclick="deleteCronJob('${esc(j.job_id)}')">删除</button></td></tr>`);
+    setContent(`
+      <div class="panel"><h3>定时任务管理 ${d.enabled===false?'<span class="badge warn">未启用</span>':''}</h3>
+        <div class="form-row">
+          <input id="c-name" placeholder="任务名称">
+          <input id="c-expr" placeholder="Cron 表达式 如 */5 * * * *">
+          <input id="c-chat" placeholder="投递 chat_id">
+          <input id="c-tz" placeholder="时区" value="Asia/Shanghai">
+        </div>
+        <div class="form-row">
+          <input id="c-prompt" style="flex:1;min-width:260px" placeholder="到期执行的提示词内容">
+          <button class="btn primary" onclick="createCronJob()">新建任务</button>
+        </div>
+        ${table(["名称", "表达式", "时区", "状态", "下次运行", "上次结果", "操作"], rows)}
       </div>`);
   },
 
@@ -530,6 +592,56 @@ window.clearSessMsgs = async function(channel, chatId) {
 window.mPrev = function() { document.getElementById("m-page").value = Math.max(0, Number(document.getElementById("m-page").value) - 1); refreshCurrent(); };
 window.mNext = function() { document.getElementById("m-page").value = Number(document.getElementById("m-page").value) + 1; refreshCurrent(); };
 window.postAndReload = async function(path, body) { await api(path, { method: "POST", json: body || {} }); toast("操作成功"); refreshCurrent(); };
+window.showAttachment = async function(ref) {
+  try {
+    const a = await api("/attachments/" + encodeURIComponent(ref));
+    const meta = esc(JSON.stringify(a.metadata || {}, null, 2));
+    const preview = a.extracted_text_preview ? `<pre style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(a.extracted_text_preview)}</pre>` : (a.vision_caption ? `<pre>${esc(a.vision_caption)}</pre>` : `<p class="muted">（无文本预览；原始文件存在：${a.blob_exists ? "是" : "否"}）</p>`);
+    showModal(`附件详情：${a.file_name}`, `<p class="muted">ID：${esc(a.attachment_id)} · MIME：${esc(a.mime)} · 状态：${esc(a.status)} · 会话：${esc(a.chat_id)}</p><h4>元信息</h4><pre class="json">${meta}</pre><h4>提取内容预览</h4>${preview}${a.error ? `<p class="badge err">${esc(a.error)}</p>` : ""}`);
+  } catch (e) { toast("加载附件失败：" + (e.message || e), "err"); }
+};
+window.decideApproval = async function(id, action) {
+  const reason = prompt(action === "approve" ? "批准备注（可选）：" : "拒绝原因：", action === "approve" ? "" : "控制台拒绝");
+  if (reason === null) return;
+  try {
+    const r = await api("/approvals/" + encodeURIComponent(id) + "/decide", { method: "POST", json: { action, reason } });
+    toast(r.message || "审批已处理", r.ok ? "ok" : "err");
+    refreshCurrent();
+  } catch (e) { toast("审批失败：" + (e.message || e), "err"); }
+};
+window.toggleCronJob = async function(id, enabled) {
+  try { await api("/cron/jobs/" + encodeURIComponent(id), { method: "PATCH", json: { enabled } }); toast(enabled ? "任务已启用" : "任务已停用"); refreshCurrent(); }
+  catch (e) { toast("操作失败：" + (e.message || e), "err"); }
+};
+window.runCronNow = async function(id) {
+  try { await api("/cron/jobs/" + encodeURIComponent(id) + "/run", { method: "POST" }); toast("已触发执行"); refreshCurrent(); }
+  catch (e) { toast("触发失败：" + (e.message || e), "err"); }
+};
+window.deleteCronJob = async function(id) {
+  if (!confirm("确定删除该定时任务？")) return;
+  try { await api("/cron/jobs/" + encodeURIComponent(id), { method: "DELETE" }); toast("任务已删除"); refreshCurrent(); }
+  catch (e) { toast("删除失败：" + (e.message || e), "err"); }
+};
+window.showCronRuns = async function(id) {
+  try {
+    const d = await api("/cron/jobs/" + encodeURIComponent(id) + "/runs?limit=30");
+    const rows = (d.items || []).map(r => `<tr><td class="muted">${fmtTime(r.started_at)}</td><td>${statusBadge(r.status)}</td><td>${r.duration_ms||0} ms</td><td>${esc((r.reply_preview||r.error||"").slice(0,120))}</td></tr>`);
+    showModal("任务执行历史", table(["开始时间", "状态", "耗时", "结果摘要"], rows));
+  } catch (e) { toast("加载执行历史失败：" + (e.message || e), "err"); }
+};
+window.createCronJob = async function() {
+  const body = {
+    name: (document.getElementById("c-name").value || "").trim(),
+    cron_expr: (document.getElementById("c-expr").value || "").trim(),
+    chat_id: (document.getElementById("c-chat").value || "").trim(),
+    timezone: (document.getElementById("c-tz").value || "").trim() || "Asia/Shanghai",
+    prompt_text: (document.getElementById("c-prompt").value || "").trim(),
+    channel: "feishu",
+  };
+  if (!body.name || !body.cron_expr || !body.chat_id || !body.prompt_text) { toast("请填写名称、Cron 表达式、投递 chat_id 和提示词", "err"); return; }
+  try { await api("/cron/jobs", { method: "POST", json: body }); toast("定时任务已创建"); refreshCurrent(); }
+  catch (e) { toast("创建失败：" + (e.message || e), "err"); }
+};
 window.retrySelectedEvents = async function() {
   const ids = Array.from(document.querySelectorAll(".q-check:checked")).map(x => Number(x.value));
   if (!ids.length) { toast("请先勾选队列项", "err"); return; }

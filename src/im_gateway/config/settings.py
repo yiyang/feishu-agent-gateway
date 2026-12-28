@@ -135,6 +135,20 @@ class Settings(BaseSettings):
     tts_model: str = "tts-1"
     tts_voice: str = "alloy"
 
+    # ---- Attachments / document understanding / vision -------------------------
+    enable_attachments: bool = True
+    attachment_max_file_mb: int = Field(default=30, ge=1, le=200)
+    attachment_max_per_message: int = Field(default=6, ge=1, le=20)
+    attachment_inline_chars: int = Field(default=24_000, ge=1000, le=200_000)
+    attachment_single_inline_chars: int = Field(default=12_000, ge=500, le=100_000)
+    attachment_image_max_dim: int = Field(default=1568, ge=256, le=8192)
+    attachment_storage_quota_mb: int = Field(default=1024, ge=64, le=102_400)
+    attachment_ttl_hours: float = Field(default=24.0, ge=1.0, le=720.0)
+    vision_caption_enabled: bool = False
+    vision_base_url: str = ""
+    vision_api_key: SecretStr = Field(default=SecretStr(""))
+    vision_model: str = "gpt-4o-mini"
+
     # ---- Streaming cards, human approval & cron --------------------------------
     enable_streaming_cards: bool = False
     streaming_card_interval_seconds: float = 1.2

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from im_gateway.domain.sessions import Session
@@ -95,6 +96,13 @@ class ComplianceService:
                     (subject_id, subject_id),
                 ).fetchall()
                 sections["messages"] = [dict(r) for r in rows]
+                arows = conn.execute(
+                    "SELECT attachment_id, event_id, message_id, channel, chat_id, sender_id, file_name, mime, kind, "
+                    "size_bytes, sha256, storage_path, extracted_path, char_count, status, error, created_at "
+                    "FROM message_attachments WHERE sender_id=? OR chat_id=? ORDER BY created_at ASC LIMIT 20000",
+                    (subject_id, subject_id),
+                ).fetchall()
+                sections["attachments"] = [dict(r) for r in arows]
 
             if scope in ("all", "sessions"):
                 rows = conn.execute(
@@ -179,11 +187,24 @@ class ComplianceService:
         report: dict[str, Any] = {"request_id": req_id, "subject_pseudonym": pseudo, "scope": scope, "deleted": {}, "pseudonymized": {}}
         now_iso = datetime.now(UTC).isoformat()
 
+        candidate_files: list[tuple[str, str, str]] = []
         # Cross-table cleanup inside one atomic transaction (audit chain excluded by design).
         with self.repo.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 if scope in ("all", "messages"):
+                    frows = conn.execute(
+                        "SELECT sha256, storage_path, extracted_path FROM message_attachments "
+                        "WHERE sender_id=? OR chat_id=?",
+                        (subject_id, subject_id),
+                    ).fetchall()
+                    candidate_files = [
+                        (str(r["sha256"] or ""), str(r["storage_path"] or ""), str(r["extracted_path"] or ""))
+                        for r in frows
+                    ]
+                    report["deleted"]["message_attachments"] = conn.execute(
+                        "DELETE FROM message_attachments WHERE sender_id=? OR chat_id=?", (subject_id, subject_id)
+                    ).rowcount
                     report["deleted"]["message_archive"] = conn.execute(
                         "DELETE FROM message_archive WHERE sender_id=? OR chat_id=?", (subject_id, subject_id)
                     ).rowcount
@@ -240,6 +261,35 @@ class ComplianceService:
                 conn.rollback()
                 self.compliance.complete_erasure(req_id, {**report, "status": "failed"})
                 raise
+
+        # Best-effort removal of unreferenced on-disk blobs & extracted text sidecars.
+        # Safety: only unlink paths whose basename embeds the row's sha256 digest so a
+        # tampered DB path can never delete arbitrary host files. Shared CAS blobs stay.
+        if candidate_files:
+            removed = 0
+            seen_targets: set[str] = set()
+            for sha256, storage_path, extracted_path in candidate_files:
+                for p_str in (extracted_path, storage_path):
+                    if not p_str or p_str in seen_targets:
+                        continue
+                    seen_targets.add(p_str)
+                    p = Path(p_str)
+                    if not sha256 or len(sha256) != 64 or not p.name.startswith(sha256):
+                        continue
+                    # Confirm no remaining metadata row references this content digest
+                    with self.repo.connection() as conn:
+                        ref_row = conn.execute(
+                            "SELECT 1 AS x FROM message_attachments WHERE sha256=? LIMIT 1", (sha256,)
+                        ).fetchone()
+                    if ref_row is not None:
+                        continue
+                    try:
+                        if p.is_file():
+                            p.unlink()
+                            removed += 1
+                    except OSError as exc:
+                        logger.warning("erasure_file_unlink_failed", extra={"path": str(p), "error": str(exc)})
+            report["files_removed"] = removed
 
         self.compliance.complete_erasure(req_id, report)
         self._audit(

@@ -7,7 +7,7 @@
 - **多后端可插拔与降级链**：支持 `stdin` / `arg` / `file` 三种 prompt 输入模式，`text` / `json` / `jsonl` 三种输出解析格式，`{session}` 会话续接；`MultiAgentOrchestrator` 支持运行时热切换默认模型、降级链和熔断恢复。
 - **全渠道接入**：飞书原生（签名/加解密/消息卡片/代码围栏安全分段）、企业微信（AES-CBC + SHA1 + XXE 防护）、钉钉（加签 webhook）、Slack（v0 签名防篡改）。
 - **生产级持久队列与完整双后端**：默认 SQLite WAL 队列；可选 PostgreSQL 16 完整双后端（`FOR UPDATE SKIP LOCKED` 多副本并发领取 + 方言桥翻译全部 typed SQL，审批/Cron/RBAC/ABAC/合规/审计链在 PG 下全部可用，CI 真实 Postgres 16 集成测试门禁）。支持租约领取与同会话串行、崩溃租约回收、指数退避重试、死信队列（DLQ）与 dry-run/批量重放。
-- **完整运维管理面**：`/admin` 内置零 CDN 依赖单页控制台（11 个视图）+ `/admin/api/v1` 70+ REST 接口，支持 HMAC 令牌签发、防爆破 IP 锁定、RBAC 角色继承与细粒度权限点、配置快照 diff/回滚。
+- **完整运维管理面**：`/admin` 内置零 CDN 依赖单页控制台（14 个视图，含附件与文档、审批中心、定时任务）+ `/admin/api/v1` 70+ REST 接口，支持 HMAC 令牌签发、防爆破 IP 锁定、RBAC 角色继承与细粒度权限点、配置快照 diff/回滚。
 - **安全与数据合规**：不可篡改哈希链审计（含 HMAC 检查点）、访问策略引擎（CIDR/时段/正则/斜杠命令/长度）、带 MOD 11-2 与 Luhn 校验的 PII 检测、提示词注入检测与出站密钥扫描、主体数据导出/假名化擦除与 TTL 保留策略。
 - **插件与扩展**：8 个内置插件、受限 `builtins` 进程内沙箱与子进程沙箱、9 种生命周期 Hook 总线（含超时和错误熔断）、版本化安装/回滚。
 - **可观测性**：Prometheus 指标导出、W3C `traceparent` + OTLP/HTTP trace 导出与瀑布图、分级健康探针（live/ready）、内置告警引擎与运维报告。
@@ -15,6 +15,7 @@
 - **流式输出与飞书渐进卡片**：`provider.stream` 增量 UTF-8 解码与 JSONL delta/快照差分，进程组超时回收；`complete_streaming` 未产出首字符前才降级防重复拼接；飞书卡片节流原地更新并自动回退纯文本分段。
 - **人机审批闭环（HITL）**：高危命令正则拦截 → 飞书审批卡片按钮 / `/approve` 斜杠 / Admin API 三路决策（CAS 防并发重批 + 审批人白名单）→ HMAC 签名绑定会话的单次消费令牌重入队列，恰好执行一次。
 - **Cron 持久化调度与数据级 ABAC**：支持时区/DST、5/6 字段、英文别名与 Vixie 日/周并集语义的 cron 解析；misfire/overlap 策略、运行历史与连续失败自动停用；ABAC 递归条件树、`value_from` 属主比对、CIDR 与跨夜时段窗口接入会话/消息/合规接口。
+- **多模态附件与文档理解管线**：飞书文件/图片/富文本内嵌图片与文件、Slack 文件自动下载与 CAS 存储；安全解析 DOCX（标题/列表/表格）、XLSX（多工作表/共享字符串/公式/稀疏列）、PPTX（页序排序）、PDF（`pypdf` 主引擎 + ASCII85/Flate 纯 Python 兜底）、GB18030/BOM 文本、HTML/CSV/JSON/代码；防 zip 炸弹/XXE/路径穿越/加密文件/SSRF；附件正文提示词注入拦截时正文与本地路径双重隔离；自动向具备读文件能力的 headless CLI 下发本地图片/提取文本路径，并可选接入视觉模型描述。
 
 ## 架构图
 
@@ -151,3 +152,4 @@ make bench
 - [安全与数据合规](docs/security-compliance.md)
 - [可观测性指南](docs/observability.md)
 - [高级自动化：流式卡片、人机审批、Cron 与 ABAC](docs/advanced-automation.md)
+- [附件与多模态文档理解](docs/attachments-and-documents.md)

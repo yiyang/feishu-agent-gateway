@@ -56,6 +56,14 @@ from im_gateway.im.registry import AdapterRegistry
 from im_gateway.im.slack.client import SlackClient
 from im_gateway.im.wecom.client import WeComClient
 from im_gateway.media.asr import HTTPASRProvider
+from im_gateway.media.attachments import (
+    AttachmentProcessor,
+    VisionCaptioner,
+    extract_attachment_refs,
+    is_placeholder_only_text,
+    make_downloader,
+)
+from im_gateway.media.documents import DocumentLimits
 from im_gateway.media.pipeline import VoicePipeline
 from im_gateway.media.storage import MediaStorage
 from im_gateway.media.transcode import Transcoder
@@ -79,6 +87,7 @@ from im_gateway.security.approval import ApprovalService
 from im_gateway.gateway.cron import CronJobStore, CronRunner
 from im_gateway.im.feishu.streaming_card import StreamingCardSession
 from im_gateway.security.threat import ThreatDetector
+from im_gateway.storage.attachments import AttachmentRepository
 from im_gateway.storage.postgres import PGQueueRepository, PostgresRepository
 from im_gateway.storage.repositories import (
     AlertRepository,
@@ -177,6 +186,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     trace_repo = TraceRepository(repo)
     dlq_repo = DeadLetterRepository(repo)
     audit_chain = AuditChainRepository(repo)
+    attachment_repo = AttachmentRepository(repo, postgres=is_pg)
     alert_repo = AlertRepository(repo)
     memory_repo = MemoryRepository(repo)
 
@@ -256,7 +266,12 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     pkg_manager = PluginPackageManager(plugin_root.parent / "plugin_packages")
 
     # ---- Media / voice pipeline ----------------------------------------
-    media_storage = MediaStorage(data_dir / "media")
+    media_storage = MediaStorage(
+        data_dir / "media",
+        max_total_bytes=cfg.attachment_storage_quota_mb * 1024 * 1024,
+        max_single_file_bytes=cfg.attachment_max_file_mb * 1024 * 1024,
+        default_ttl_seconds=cfg.attachment_ttl_hours * 3600.0,
+    )
     transcoder = Transcoder()
     asr_providers = []
     tts_providers = []
@@ -281,6 +296,47 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     # ---- Security guards -----------------------------------------------
     redactor = Redactor()
     threat = ThreatDetector(redactor=redactor)
+
+    def _attachment_threat_scan(text: str) -> tuple[str, bool]:
+        ta = threat.inspect_inbound(text)
+        if not ta.allowed:
+            return "", True
+        if ta.action == "sanitize":
+            return ta.sanitized_text, False
+        return text, False
+
+    def _attachment_security_event(kind: str, detail: dict[str, Any]) -> None:
+        metrics.counter("security.attachment_threat_blocked").inc()
+        try:
+            audit_chain.append(
+                event=kind, actor=str(detail.get("sender_id", "")), action="attachment",
+                outcome="deny", detail=detail,
+            )
+        except Exception as exc:
+            logger.warning("attachment_audit_failed", extra={"error": str(exc)})
+
+    vision_captioner = None
+    if cfg.vision_caption_enabled and cfg.vision_base_url:
+        vision_captioner = VisionCaptioner(
+            base_url=cfg.vision_base_url,
+            api_key=cfg.vision_api_key.get_secret_value(),
+            model=cfg.vision_model,
+        )
+    attachment_processor: AttachmentProcessor | None = None
+    attachment_downloader = None
+    if cfg.enable_attachments:
+        attachment_processor = AttachmentProcessor(
+            storage=media_storage,
+            limits=DocumentLimits(max_file_bytes=cfg.attachment_max_file_mb * 1024 * 1024),
+            max_attachments_per_message=cfg.attachment_max_per_message,
+            total_inline_chars=cfg.attachment_inline_chars,
+            single_inline_chars=cfg.attachment_single_inline_chars,
+            image_max_dimension=cfg.attachment_image_max_dim,
+            vision=vision_captioner,
+            threat_scanner=_attachment_threat_scan,
+            on_security_event=_attachment_security_event,
+        )
+        attachment_downloader = make_downloader(adapters, max_bytes=cfg.attachment_max_file_mb * 1024 * 1024)
     policy_engine = PolicyEngine([])
     if cfg.policy_file and Path(cfg.policy_file).exists():
         try:
@@ -457,19 +513,60 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 return
 
         # 5. Voice message transcription if audio and voice pipeline configured
+        # Note: both download_resource_bytes and transcribe_bytes are coroutines and must be awaited directly.
         if event.message_type is MessageType.AUDIO and voice_pipeline is not None and adapters.get(event.channel) is not None:
             file_key = event.raw_content.get("file_key") or ""
-            if file_key and isinstance(feishu_adapter, FeishuClient):
+            if file_key and feishu_adapter is not None and hasattr(feishu_adapter, "download_resource_bytes"):
                 try:
-                    audio_bytes = await asyncio.to_thread(
-                        feishu_adapter.download_resource_bytes, event.message_id, file_key, resource_type="file"
+                    audio_bytes = await feishu_adapter.download_resource_bytes(
+                        event.message_id, file_key, resource_type="file"
                     )
-                    vr = await asyncio.to_thread(voice_pipeline.transcribe_bytes, audio_bytes, suffix=".ogg")
+                    vr = await voice_pipeline.transcribe_bytes(audio_bytes, suffix=".ogg")
                     if vr.text.strip():
+                        event.metadata["original_text"] = event.text
                         event.text = vr.text.strip()
                         event.metadata["asr_backend"] = vr.asr_backend
                 except Exception as exc:
                     logger.warning("voice_transcribe_failed", extra={"error": str(exc)})
+
+        # 5b. Attachment / image / document understanding pipeline
+        if (
+            attachment_processor is not None
+            and attachment_downloader is not None
+            and cfg.enable_attachments
+            and not event.metadata.get("attachment_processed")
+        ):
+            refs = extract_attachment_refs(event)
+            if refs:
+                abundle = await attachment_processor.process(event, attachment_downloader)
+                try:
+                    attachment_repo.record_batch(abundle.to_db_rows(event))
+                except Exception as exc:
+                    logger.warning("attachment_persist_failed", extra={"error": str(exc)})
+                metrics.counter("media.attachments_processed").inc(event.channel.value)
+                if audit_chain is not None:
+                    try:
+                        audit_chain.append(
+                            event="attachment.processed",
+                            actor=event.sender_id,
+                            action="attachment",
+                            outcome="ok" if abundle.failed_count == 0 else "partial",
+                            detail={
+                                "total": abundle.total_count,
+                                "succeeded": abundle.success_count,
+                                "failed": abundle.failed_count,
+                                "items": [{"file": it.file_name, "status": it.status, "sha256": it.sha256[:16]} for it in abundle.items],
+                            },
+                            trace_id=tid,
+                        )
+                    except Exception as exc:
+                        logger.warning("attachment_audit_append_failed", extra={"error": str(exc)})
+                if abundle.total_count > 0:
+                    if abundle.success_count == 0 and abundle.failed_count > 0 and is_placeholder_only_text(event.text, event.message_type):
+                        reasons = "；".join(f"{it.file_name}: {it.error}" for it in abundle.items[:3])
+                        await _deliver_reply(adapters, repo, event, f"附件处理失败：{reasons}\n请重新发送文件，或把主要内容粘贴为文字。")
+                        return
+                    attachment_processor.apply_to_event(event, abundle)
 
         # 6. Slash command hook interception
         command_reply: str | None = None

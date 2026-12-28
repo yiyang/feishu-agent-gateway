@@ -176,11 +176,12 @@ class AgentRuntime:
                     handled_by="budget_guard",
                 )
 
-        # 3. Explicit memory capture from user disclosures
+        # 3. Explicit memory capture from user disclosures (caption only, never document dumps)
         if self.memory is not None:
             try:
+                mem_text = event.metadata.get("original_text") or event.text
                 self.memory.extract_from_user_message(
-                    event.text, scope="user", subject_id=event.sender_id
+                    mem_text, scope="user", subject_id=event.sender_id
                 )
             except Exception as exc:
                 logger.warning("memory_extract_failed", extra={"error": str(exc)})
@@ -297,7 +298,8 @@ class AgentRuntime:
                 # Attach compact note for transparency/debugging
                 session.context.variables["dropped_msgs"] = str(assembled.plan.dropped_messages)
 
-            session.append(ChatMessage.from_text(event.message_id, "user", event.text))
+            history_user_text = event.metadata.get("history_text") or event.text
+            session.append(ChatMessage.from_text(event.message_id, "user", history_user_text))
             session.append(ChatMessage.from_text(uuid.uuid4().hex, "assistant", reply_text))
             session.touch()
             self.fsm.try_transition(session, TransitionEvent.GENERATION_FINISHED)

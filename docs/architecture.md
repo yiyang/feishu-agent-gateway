@@ -54,7 +54,8 @@ im-gateway 是一个自包含的多渠道 IM → AI Agent 网关。它不绑定�
 | `agent/` | `profiles.py`, `provider.py`, `orchestrator.py`, `runtime.py`, `memory.py`, `tokenizer.py` | Profile 注册表、子进程驱动、降级链与熔断、运行时记忆/预算/FSM、BM25+哈希向量召回 |
 | `gateway/` | `worker.py`, `rules.py`, `ratelimit.py`, `replay.py`, `circuit.py`, `ingress.py`, `scheduler.py` | 持久队列 worker、路由规则、令牌桶限流、死信/归档重放、熔断器、提醒调度 |
 | `im/` | `feishu/`, `wecom/`, `dingtalk/`, `slack/` | 各平台签名/加解密/消息解析/回复投递与分段 |
-| `storage/` | `sqlite.py`, `migrations.py`, `repositories.py`, `query.py`, `postgres.py`, `dialect.py` | WAL + 连接池、v1→v4 迁移、双后端类型化仓储、参数化安全 SQL 构造器、PG 方言桥与 `SKIP LOCKED` 队列 |
+| `media/` | `attachments.py`, `documents.py`, `storage.py`, `pipeline.py`, `image.py`, `transcode.py`, `asr.py`, `tts.py` | 附件发现与跨端下载（SSRF 防护）、OOXML/PDF/文本/HTML/CSV 安全解析、CAS 媒体配额与 TTL、图片缩放、语音转写与合成 |
+| `storage/` | `sqlite.py`, `migrations.py`, `repositories.py`, `attachments.py`, `query.py`, `postgres.py`, `dialect.py` | WAL + 连接池、v1→v5 迁移、双后端类型化仓储（含附件元数据）、参数化安全 SQL 构造器、PG 方言桥与 `SKIP LOCKED` 队列 |
 | `plugins/` | `loader.py`, `hooks.py`, `sandbox.py`, `market.py`, `permissions.py`, `builtin_catalog.py` | 插件加载、9 种 Hook 总线、进程内受限 builtins 沙箱与子进程沙箱、版本化安装/回滚、8 个内置插件 |
 | `security/` | `rbac.py`, `policy.py`, `pii.py`, `compliance.py`, `threat.py`, `integrity.py` | RBAC、访问策略、PII 校验检测、合规导出/擦除/保留、提示注入与密钥扫描、哈希链与 HMAC 令牌 |
 | `observability/` | `metrics.py`, `prom.py`, `otel.py`, `health.py`, `alerts.py`, `tracing.py` | Counter/Histogram/Timer/Gauge、Prometheus 导出、W3C traceparent + OTLP 导出、健康探针、告警引擎与运维报告 |
@@ -88,7 +89,7 @@ claim (BEGIN IMMEDIATE, status='processing', lease_until=now+lease_seconds)
     - `instr(` → `strpos(`；内层 `COMMIT`/`ROLLBACK`/PRAGMA 映射为 no-op（事务边界统一由连接上下文管理）。
   - **行与游标兼容**：`PGRow` 继承 `dict` 同时支持列名与整数/切片索引（兼容 `.fetchone()[0]` 计数写法）；`lastrowid` 通过同会话 `SELECT lastval()` 回退获取；临时游标析构自动关闭防泄漏；`ROUND(CAST(SUM(cost_usd) AS NUMERIC), 6)` 等数值写法在两种后端语义一致。
   - **队列与重放一致性**：`PGQueueRepository.move_to_dlq` 与 SQLite 实现一致地 `DELETE` 原队列行、仅写入 `dead_letters`，避免重放（`ReplayService.replay_dlq` 沿用原 `event_id`）时因 `ON CONFLICT (event_id) DO NOTHING` 静默丢消息；`ArchiveRepository.record` 按 `rowcount == 1` 返回真实归档去重结果。
-  - **CI 集成门禁**：`.github/workflows/ci.yml` 的 `postgres-integration` job 启动 `postgres:16-alpine` service，执行 `tests/test_postgres_dual_backend.py`（校验 24 张表与 SQLite v4 的表/列/主键零漂移、多线程审计链并发追加、审批 CAS 并发唯一成功、DLQ 重放、合规擦除事务回滚与全链路 webhook→PG 队列→Agent→审批→Cron e2e）。本地复现：
+  - **CI 集成门禁**：`.github/workflows/ci.yml` 的 `postgres-integration` job 启动 `postgres:16-alpine` service，执行 `tests/test_postgres_dual_backend.py` 与 `tests/test_attachments_documents.py`（校验 25 张表与 SQLite v5 的表/列/主键零漂移、多线程审计链并发追加、审批 CAS 并发唯一成功、DLQ 重放、合规擦除事务回滚、附件 PG `ILIKE` 检索与文件级擦除、全链路 webhook→PG 队列→Agent→审批→Cron e2e）。本地复现：
     `IMGW_TEST_PG_DSN=postgresql://... PYTHONPATH=src pytest tests/test_postgres_dual_backend.py`（未设置 `IMGW_TEST_PG_DSN` 时自动 skip）。
 
 ## 6. 扩展点

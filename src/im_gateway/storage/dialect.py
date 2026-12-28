@@ -46,6 +46,7 @@ TABLE_PK_COLUMNS: dict[str, list[str]] = {
     "event_queue": ["id"],
     "memories": ["id"],
     "message_archive": ["row_id"],
+    "message_attachments": ["attachment_id"],
     "outbound_messages": ["message_id"],
     "plugin_states": ["name"],
     "processed_events": ["event_id"],

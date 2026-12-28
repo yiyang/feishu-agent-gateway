@@ -273,6 +273,20 @@ PG_DDL: tuple[str, ...] = (
         failed INTEGER NOT NULL DEFAULT 0, dry_run INTEGER NOT NULL DEFAULT 0,
         actor TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, finished_at TEXT
     )""",
+    """CREATE TABLE IF NOT EXISTS message_attachments (
+        attachment_id TEXT PRIMARY KEY, event_id TEXT NOT NULL DEFAULT '',
+        message_id TEXT NOT NULL DEFAULT '', channel TEXT NOT NULL, chat_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL DEFAULT '', file_name TEXT NOT NULL, mime TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'file', size_bytes BIGINT NOT NULL DEFAULT 0,
+        sha256 TEXT NOT NULL DEFAULT '', storage_path TEXT NOT NULL DEFAULT '',
+        extracted_path TEXT NOT NULL DEFAULT '', char_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'ok', error TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_attach_chat_time ON message_attachments(chat_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_attach_event ON message_attachments(event_id)",
+    "CREATE INDEX IF NOT EXISTS idx_attach_sender ON message_attachments(sender_id)",
+    "CREATE INDEX IF NOT EXISTS idx_attach_created ON message_attachments(created_at)",
 )
 
 

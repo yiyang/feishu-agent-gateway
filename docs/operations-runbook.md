@@ -128,3 +128,13 @@ im-gateway audit export --out /backup/audit.jsonl --limit 1000 --db data/im_gate
 默认内置 5 条告警规则（`default_alert_rules()`），支持 `for_seconds` 持续期判定和 `cooldown_seconds` 冷却抑制，触发与恢复（FIRING → RESOLVED）均可通过 webhook（generic / 飞书 / 钉钉格式）推送。配置 `IMGW_ALERT_WEBHOOK_URL` 与 `IMGW_ALERT_WEBHOOK_KIND` 即可启用外部通知。
 
 Prometheus 告警规则位于 `deploy/prometheus/alerts.yml`（实例宕机、死信增长、队列积压、P95 处理延迟超阈）。
+
+## 6. 附件与文档理解排障
+
+- **用户反馈“发了 PDF/文件但 AI 看不到内容”**：先 `im-gateway attachments list --chat-id <oc_xxx>` 或 Admin API `GET /admin/api/v1/attachments?chat_id=...` 查看该附件 `status` 与 `error`。
+  - `status=error` 且错误含权限/230100（`file_key` 无效或过期）：确认飞书应用已开通 `im:resource`（获取消息中的资源文件）权限且 `file_key` 未过期；飞书图片必须走 `type=image`（网关已按消息类型自动传参）。
+  - `status=blocked`：附件正文命中提示词注入拦截规则（`security.attachment_threat_blocked` 指标与审计链均有记录）。正文和本地路径都不会下发给模型，属于预期安全行为，切勿简单放宽拦截。
+  - 扫描件 PDF：无文本层时网关会如实告知模型该 PDF 为扫描页，建议用户截图关键页以图片消息发送（模型可读本地图片路径；配置 `IMGW_VISION_CAPTION_ENABLED=true` 后也会附带文字描述）。
+  - 密码保护的 Office/PDF：返回明确的中文提示要求用户解密后再发，不会以乱码内容污染上下文。
+- **磁盘配额与清理**：媒体 blob 存于 `data/media`（内容寻址去重），达到 `IMGW_ATTACHMENT_STORAGE_QUOTA_MB` 时会自动清理过期文件；也可手动清理较久未访问的文件而无需停服。合规主体擦除（`erase_subject`）会在删除附件元数据后同步删除不再被其他记录引用的原始 blob 与提取文本 sidecar。
+- **多副本文件预览**：模型读取附件发生在领取任务的 worker Pod 本地，天然一致；若 Admin API 跨 Pod 预览看不到 `extracted_text_preview`，为 `data/media` 挂载 RWX 共享卷即可。详见 `docs/attachments-and-documents.md`。

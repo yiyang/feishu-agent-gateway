@@ -57,6 +57,7 @@ from im_gateway.security.integrity import sign_checkpoint
 from im_gateway.security.policy import PolicyEngine
 from im_gateway.security.rbac import PERMISSIONS_CATALOG, RBACEngine
 from im_gateway.security.threat import ThreatDetector
+from im_gateway.storage.attachments import AttachmentRepository
 from im_gateway.storage.query import F, builder_for
 from im_gateway.storage.repositories import (
     AlertRepository,
@@ -135,6 +136,7 @@ class AdminService:
         self.trace_repo = TraceRepository(r)
         self.alert_repo = AlertRepository(r)
         self.compliance_repo = ComplianceRepository(r)
+        self.attachment_repo = AttachmentRepository(r, postgres=self.ctx.is_postgres)
 
         self.rbac = ctx.rbac_engine or RBACEngine(self.rbac_repo)
         self.compliance = ctx.compliance_service or ComplianceService(
@@ -409,6 +411,56 @@ class AdminService:
         if self._abac_active(principal):
             data["total"] = len(filtered)
         return data
+
+    # ==================================================================
+    # Attachments metadata & extracted text preview
+    # ==================================================================
+    def list_attachments(
+        self, *, channel: str | None = None, chat_id: str | None = None,
+        sender_id: str | None = None, kind: str | None = None, status: str | None = None,
+        search: str = "", limit: int = 50, offset: int = 0,
+        principal: Any = None, client_ip: str = "",
+    ) -> dict[str, Any]:
+        abac_on = self._abac_active(principal)
+        data = self.attachment_repo.list(
+            channel=channel, chat_id=chat_id, sender_id=sender_id, kind=kind, status=status,
+            search=search, limit=limit, offset=offset, cap_limit=(2000 if abac_on else None),
+        )
+        filtered = self._abac_filter_items(
+            data.get("items", []), "messages:read",
+            lambda it: {k: it.get(k, "") for k in ("chat_id", "channel", "sender_id")},
+            principal=principal, client_ip=client_ip,
+        )
+        if abac_on:
+            data["items"] = filtered[offset:offset + limit]
+            data["total"] = len(filtered)
+            data["has_more"] = offset + len(data["items"]) < data["total"]
+        else:
+            data["items"] = filtered
+        return data
+
+    def get_attachment(self, attachment_ref: str, *, principal: Any = None, client_ip: str = "") -> dict[str, Any] | None:
+        row = self.attachment_repo.get(attachment_ref)
+        if row is None:
+            return None
+        self._abac_check(
+            "messages:read",
+            {"chat_id": row.get("chat_id", ""), "channel": row.get("channel", ""), "sender_id": row.get("sender_id", "")},
+            principal=principal, client_ip=client_ip,
+        )
+        preview = ""
+        sidecar = str(row.get("extracted_path") or "")
+        if sidecar and sidecar.endswith(".txt"):
+            try:
+                p = Path(sidecar)
+                if p.is_file():
+                    with p.open("rb") as fh:
+                        preview = fh.read(65_536).decode("utf-8", errors="replace")[:4000]
+            except OSError:
+                preview = ""
+        row["extracted_text_preview"] = preview
+        row["blob_exists"] = bool(row.get("storage_path") and Path(str(row["storage_path"])).is_file())
+        return row
 
     # ==================================================================
     # Queue, events & DLQ
@@ -983,7 +1035,7 @@ class AdminService:
 
     def create_cron_job(self, body: CronJobCreateRequest, *, actor: str = "admin") -> dict[str, Any]:
         if self.ctx.cron_store is None:
-            raise RuntimeError("Cron 存储未启用（仅 SQLite 模式支持）")
+            raise RuntimeError("Cron 存储未启用")
         data = body.model_dump()
         data.pop("enabled", None)
         row = self.ctx.cron_store.create(**data, enabled=body.enabled)

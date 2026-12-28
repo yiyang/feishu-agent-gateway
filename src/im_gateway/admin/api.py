@@ -190,6 +190,27 @@ def create_admin_router(
             search=search, limit=limit, offset=offset, principal=_principal,
         )
 
+    @router.get(f"{api_prefix}/attachments")
+    @guarded("messages:read")
+    async def list_attachments(
+        channel: str | None = None, chat_id: str | None = None, sender_id: str | None = None,
+        kind: str | None = None, status: str | None = None, search: str = "",
+        limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
+        _principal: Principal = Depends(guard.require(None)),
+    ) -> dict[str, Any]:
+        return service.list_attachments(
+            channel=channel, chat_id=chat_id, sender_id=sender_id, kind=kind, status=status,
+            search=search, limit=limit, offset=offset, principal=_principal,
+        )
+
+    @router.get(f"{api_prefix}/attachments/{{attachment_ref}}")
+    @guarded("messages:read")
+    async def get_attachment(attachment_ref: str, _principal: Principal = Depends(guard.require(None))) -> dict[str, Any]:
+        data = service.get_attachment(attachment_ref, principal=_principal)
+        if data is None:
+            raise HTTPException(status_code=404, detail="附件记录不存在或前缀不唯一")
+        return data
+
     # ---- Queue, events, DLQ, replay ---------------------------------
     @router.get(f"{api_prefix}/events")
     @guarded("queue:read")

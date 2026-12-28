@@ -341,6 +341,7 @@ TABLE_SCHEMAS: dict[str, list[str]] = {
     "event_queue": ["id", "event_id", "channel", "chat_id", "priority", "handler", "status", "attempts", "max_attempts", "next_run_at", "lease_until", "worker_id", "trace_id", "last_error", "created_at", "updated_at"],
     "dead_letters": ["id", "event_id", "channel", "chat_id", "handler", "last_error", "attempts", "trace_id", "failed_at", "replayed"],
     "message_archive": ["row_id", "message_id", "channel", "chat_id", "sender_id", "direction", "msg_type", "content", "trace_id", "ts"],
+    "message_attachments": ["attachment_id", "event_id", "message_id", "channel", "chat_id", "sender_id", "file_name", "mime", "kind", "size_bytes", "sha256", "storage_path", "extracted_path", "char_count", "status", "error", "metadata_json", "created_at"],
     "usage_ledger": ["id", "ts", "channel", "chat_id", "sender_id", "provider", "model", "prompt_tokens", "completion_tokens", "cost_usd", "duration_ms", "status"],
     "reminders": ["id", "channel", "chat_id", "target_id", "text", "run_at", "repeat_seconds", "status", "created_by", "created_at"],
 }

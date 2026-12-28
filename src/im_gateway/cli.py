@@ -34,12 +34,14 @@ compliance_app = typer.Typer(help="Data subject export, erasure and retention", 
 threat_app = typer.Typer(help="Prompt-injection and outbound secret scanning", no_args_is_help=True)
 approvals_app = typer.Typer(help="Human approval requests inspection and decision", no_args_is_help=True)
 cron_app = typer.Typer(help="Scheduled cron jobs management", no_args_is_help=True)
+attachments_app = typer.Typer(help="Inbound attachment metadata and extracted text", no_args_is_help=True)
 
 for _sub, _name in [
     (keyring_app, "keyring"), (secrets_app, "secrets"), (audit_app, "audit"),
     (dlq_app, "dlq"), (sessions_app, "sessions"), (plugins_app, "plugins"),
     (rules_app, "rules"), (policy_app, "policy"), (compliance_app, "compliance"),
     (threat_app, "threat"), (approvals_app, "approvals"), (cron_app, "cron"),
+    (attachments_app, "attachments"),
 ]:
     app.add_typer(_sub, name=_name)
 
@@ -1066,6 +1068,57 @@ def cron_remove(
     _print_json({"deleted": ok, "job_id": job_id})
     if not ok:
         raise typer.Exit(code=1)
+
+
+@attachments_app.command("list")
+def attachments_list(
+    chat_id: str | None = typer.Option(None, "--chat-id"),
+    channel: str | None = typer.Option(None, "--channel"),
+    status: str | None = typer.Option(None, "--status", help="ok/partial/blocked/error"),
+    search: str = typer.Option("", "--search", help="文件名包含关键字"),
+    limit: int = typer.Option(30, "--limit", min=1, max=200),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """List processed message attachments."""
+    from im_gateway.storage.attachments import AttachmentRepository
+
+    repo = _sqlite_repo(_settings(sqlite_path))
+    try:
+        data = AttachmentRepository(repo).list(
+            chat_id=chat_id, channel=channel, status=status, search=search, limit=limit,
+        )
+        _print_json(data)
+    finally:
+        repo.close()
+
+
+@attachments_app.command("show")
+def attachments_show(
+    attachment_ref: str = typer.Argument(..., help="Full attachment_id or unique prefix (>=4 chars)"),
+    extract_full: bool = typer.Option(False, "--full", help="Print full extracted text sidecar instead of preview"),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Show one attachment's metadata and extracted text."""
+    from im_gateway.storage.attachments import AttachmentRepository
+
+    repo = _sqlite_repo(_settings(sqlite_path))
+    try:
+        row = AttachmentRepository(repo).get(attachment_ref)
+        if row is None:
+            _print_json({"found": False, "ref": attachment_ref})
+            raise typer.Exit(code=1)
+        sidecar = str(row.get("extracted_path") or "")
+        text_content = ""
+        if sidecar:
+            p = Path(sidecar)
+            if p.is_file():
+                text_content = p.read_text(encoding="utf-8", errors="replace")
+                if not extract_full:
+                    text_content = text_content[:4000]
+        row["extracted_text"] = text_content
+        _print_json(row)
+    finally:
+        repo.close()
 
 
 if __name__ == "__main__":
