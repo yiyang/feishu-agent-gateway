@@ -6,7 +6,7 @@
 
 - **多后端可插拔与降级链**：支持 `stdin` / `arg` / `file` 三种 prompt 输入模式，`text` / `json` / `jsonl` 三种输出解析格式，`{session}` 会话续接；`MultiAgentOrchestrator` 支持运行时热切换默认模型、降级链和熔断恢复。
 - **全渠道接入**：飞书原生（签名/加解密/消息卡片/代码围栏安全分段）、企业微信（AES-CBC + SHA1 + XXE 防护）、钉钉（加签 webhook）、Slack（v0 签名防篡改）。
-- **生产级持久队列**：SQLite WAL 持久化队列（可选 PostgreSQL `FOR UPDATE SKIP LOCKED`）、租约领取与同会话串行、崩溃租约回收、指数退避重试、死信队列（DLQ）与 dry-run/批量重放。
+- **生产级持久队列与完整双后端**：默认 SQLite WAL 队列；可选 PostgreSQL 16 完整双后端（`FOR UPDATE SKIP LOCKED` 多副本并发领取 + 方言桥翻译全部 typed SQL，审批/Cron/RBAC/ABAC/合规/审计链在 PG 下全部可用，CI 真实 Postgres 16 集成测试门禁）。支持租约领取与同会话串行、崩溃租约回收、指数退避重试、死信队列（DLQ）与 dry-run/批量重放。
 - **完整运维管理面**：`/admin` 内置零 CDN 依赖单页控制台（11 个视图）+ `/admin/api/v1` 70+ REST 接口，支持 HMAC 令牌签发、防爆破 IP 锁定、RBAC 角色继承与细粒度权限点、配置快照 diff/回滚。
 - **安全与数据合规**：不可篡改哈希链审计（含 HMAC 检查点）、访问策略引擎（CIDR/时段/正则/斜杠命令/长度）、带 MOD 11-2 与 Luhn 校验的 PII 检测、提示词注入检测与出站密钥扫描、主体数据导出/假名化擦除与 TTL 保留策略。
 - **插件与扩展**：8 个内置插件、受限 `builtins` 进程内沙箱与子进程沙箱、9 种生命周期 Hook 总线（含超时和错误熔断）、版本化安装/回滚。
@@ -127,6 +127,10 @@ kubectl apply -k deploy/k8s/
 # 运行全量测试（含 70% 覆盖率门禁）
 PYTHONPATH=src python -m pytest -p no:pylama --cov=src/im_gateway --cov-fail-under=70
 
+# 可选：对真实 PostgreSQL 16 跑双后端集成测试（未设置该变量时自动 skip）
+IMGW_TEST_PG_DSN="postgresql://imgw:imgw_test_pw@127.0.0.1:5432/imgw_test" \
+  PYTHONPATH=src python -m pytest -p no:pylama tests/test_postgres_dual_backend.py
+
 # 或者使用 Makefile
 make test-cov
 make contract
@@ -134,7 +138,7 @@ make chaos
 make bench
 ```
 
-仓库 CI（`.github/workflows/ci.yml`）在 Python 3.11 / 3.12 双矩阵上执行 Ruff、契约测试、带覆盖率门禁的 pytest 以及 Docker 镜像构建冒烟。
+仓库 CI（`.github/workflows/ci.yml`）在 Python 3.11 / 3.12 双矩阵上执行 Ruff、契约测试与带覆盖率门禁的 pytest，并由独立的 `postgres-integration` job 启动 `postgres:16-alpine` 服务运行 PostgreSQL 双后端集成测试，全部通过后再执行 Docker 镜像构建冒烟。
 
 ## 文档导航
 

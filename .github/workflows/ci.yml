@@ -56,10 +56,43 @@ jobs:
           path: coverage.xml
           if-no-files-found: ignore
 
+  postgres-integration:
+    name: PostgreSQL 16 dual-backend integration tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: imgw
+          POSTGRES_PASSWORD: imgw_test_pw
+          POSTGRES_DB: imgw_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install package with postgres & dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,postgres]"
+      - name: Run live PostgreSQL integration tests
+        env:
+          PYTHONPATH: src
+          IMGW_TEST_PG_DSN: postgresql://imgw:imgw_test_pw@localhost:5432/imgw_test
+        run: python -m pytest -p no:pylama -v tests/test_postgres_dual_backend.py
+
   docker-build:
     name: Docker image build & smoke
     runs-on: ubuntu-latest
-    needs: lint-and-test
+    needs: [lint-and-test, postgres-integration]
     steps:
       - uses: actions/checkout@v4
       - name: Build image

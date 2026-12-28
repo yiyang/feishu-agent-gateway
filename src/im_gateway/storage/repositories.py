@@ -396,23 +396,20 @@ class ArchiveRepository:
         ts: datetime | None = None,
     ) -> bool:
         with self.repo.connection() as conn:
-            try:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO message_archive(
-                        message_id, channel, chat_id, sender_id, direction, msg_type,
-                        content, trace_id, ts, extra)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        message_id, channel, chat_id, sender_id, direction, msg_type,
-                        content, trace_id, _iso(ts or datetime.now(UTC)),
-                        json.dumps(extra or {}, ensure_ascii=False),
-                    ),
-                )
-                return True
-            except sqlite3.Error:
-                return False
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO message_archive(
+                    message_id, channel, chat_id, sender_id, direction, msg_type,
+                    content, trace_id, ts, extra)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message_id, channel, chat_id, sender_id, direction, msg_type,
+                    content, trace_id, _iso(ts or datetime.now(UTC)),
+                    json.dumps(extra or {}, ensure_ascii=False),
+                ),
+            )
+            return int(cur.rowcount) == 1
 
     def query(
         self,
@@ -546,7 +543,7 @@ class UsageRepository:
                 f"""
                 SELECT provider, COUNT(*) AS turns,
                        SUM(prompt_tokens + completion_tokens) AS tokens,
-                       ROUND(SUM(cost_usd), 6) AS cost_usd
+                       ROUND(CAST(SUM(cost_usd) AS NUMERIC), 6) AS cost_usd
                 FROM usage_ledger {clauses}
                 GROUP BY provider ORDER BY cost_usd DESC
                 """,

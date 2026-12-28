@@ -54,7 +54,7 @@ im-gateway 是一个自包含的多渠道 IM → AI Agent 网关。它不绑定�
 | `agent/` | `profiles.py`, `provider.py`, `orchestrator.py`, `runtime.py`, `memory.py`, `tokenizer.py` | Profile 注册表、子进程驱动、降级链与熔断、运行时记忆/预算/FSM、BM25+哈希向量召回 |
 | `gateway/` | `worker.py`, `rules.py`, `ratelimit.py`, `replay.py`, `circuit.py`, `ingress.py`, `scheduler.py` | 持久队列 worker、路由规则、令牌桶限流、死信/归档重放、熔断器、提醒调度 |
 | `im/` | `feishu/`, `wecom/`, `dingtalk/`, `slack/` | 各平台签名/加解密/消息解析/回复投递与分段 |
-| `storage/` | `sqlite.py`, `migrations.py`, `repositories.py`, `query.py`, `postgres.py` | WAL + 连接池、v1→v3 迁移、类型化仓储、参数化安全 SQL 构造器、PG `SKIP LOCKED` 队列 |
+| `storage/` | `sqlite.py`, `migrations.py`, `repositories.py`, `query.py`, `postgres.py`, `dialect.py` | WAL + 连接池、v1→v4 迁移、双后端类型化仓储、参数化安全 SQL 构造器、PG 方言桥与 `SKIP LOCKED` 队列 |
 | `plugins/` | `loader.py`, `hooks.py`, `sandbox.py`, `market.py`, `permissions.py`, `builtin_catalog.py` | 插件加载、9 种 Hook 总线、进程内受限 builtins 沙箱与子进程沙箱、版本化安装/回滚、8 个内置插件 |
 | `security/` | `rbac.py`, `policy.py`, `pii.py`, `compliance.py`, `threat.py`, `integrity.py` | RBAC、访问策略、PII 校验检测、合规导出/擦除/保留、提示注入与密钥扫描、哈希链与 HMAC 令牌 |
 | `observability/` | `metrics.py`, `prom.py`, `otel.py`, `health.py`, `alerts.py`, `tracing.py` | Counter/Histogram/Timer/Gauge、Prometheus 导出、W3C traceparent + OTLP 导出、健康探针、告警引擎与运维报告 |
@@ -79,8 +79,17 @@ claim (BEGIN IMMEDIATE, status='processing', lease_until=now+lease_seconds)
 
 ## 5. 存储后端说明
 
-- **SQLite（默认）**：单文件 WAL 模式、连接池、`BEGIN IMMEDIATE` 事务；`storage/repositories.py` 中全部 typed 子仓储（会话、归档、用量、记忆、提醒、RBAC、插件状态、合规、审计链）均针对 SQLite `?` 占位符实现，开箱即用且事务一致。
-- **PostgreSQL（可选）**：`storage/postgres.py` 提供 `PostgresRepository`（psycopg v3、`%s` 占位、`BIGSERIAL`、`ON CONFLICT`）与 `PGQueueRepository`（`FOR UPDATE SKIP LOCKED` 并发领取）。适合高并发多实例水平扩展场景。
+- **SQLite（默认）**：单文件 WAL 模式、连接池、`BEGIN IMMEDIATE` 事务；`storage/repositories.py` 中全部 typed 子仓储（会话、归档、用量、记忆、提醒、RBAC、插件状态、合规、审计链）开箱即用且事务一致。
+- **PostgreSQL（可选，全平台能力双后端等价）**：`storage/postgres.py` 提供 `PostgresRepository`（psycopg v3、`dict_row`）与 `PGQueueRepository`（`FOR UPDATE SKIP LOCKED` 多实例并发领取）。当 `IMGW_STORAGE_BACKEND=postgres` 时，typed 仓储、HITL 审批、Cron 调度、RBAC、ABAC、合规导出/擦除、审计链哈希校验、队列健康探针与后台调度器**全部启用**，不再退化为受限模式。
+  - **方言桥 `storage/dialect.py`**：typed 仓储与合规 SQL 统一以 SQLite 方言编写，经 `translate_pg_sql` 自动翻译为 psycopg 3 `pyformat`：
+    - `?` → `%s`（跳过单双引号字符串与 `--`/`/* */` 注释，字面量 `%` 转义为 `%%`；已含 `%s` 的原生 PG SQL 原样透传）；
+    - `BEGIN IMMEDIATE` → `SELECT pg_advisory_xact_lock(1298025543)`（事务级咨询锁，保留单写者读-改-写串行语义，随外层 `connection()` 提交/回滚自动释放，无需维护锁表）；
+    - `INSERT OR IGNORE` → `INSERT ... ON CONFLICT DO NOTHING`；`INSERT OR REPLACE` 依据静态主键表 `TABLE_PK_COLUMNS` 生成 `ON CONFLICT (<pks>) DO UPDATE SET col=EXCLUDED.col`；
+    - `instr(` → `strpos(`；内层 `COMMIT`/`ROLLBACK`/PRAGMA 映射为 no-op（事务边界统一由连接上下文管理）。
+  - **行与游标兼容**：`PGRow` 继承 `dict` 同时支持列名与整数/切片索引（兼容 `.fetchone()[0]` 计数写法）；`lastrowid` 通过同会话 `SELECT lastval()` 回退获取；临时游标析构自动关闭防泄漏；`ROUND(CAST(SUM(cost_usd) AS NUMERIC), 6)` 等数值写法在两种后端语义一致。
+  - **队列与重放一致性**：`PGQueueRepository.move_to_dlq` 与 SQLite 实现一致地 `DELETE` 原队列行、仅写入 `dead_letters`，避免重放（`ReplayService.replay_dlq` 沿用原 `event_id`）时因 `ON CONFLICT (event_id) DO NOTHING` 静默丢消息；`ArchiveRepository.record` 按 `rowcount == 1` 返回真实归档去重结果。
+  - **CI 集成门禁**：`.github/workflows/ci.yml` 的 `postgres-integration` job 启动 `postgres:16-alpine` service，执行 `tests/test_postgres_dual_backend.py`（校验 24 张表与 SQLite v4 的表/列/主键零漂移、多线程审计链并发追加、审批 CAS 并发唯一成功、DLQ 重放、合规擦除事务回滚与全链路 webhook→PG 队列→Agent→审批→Cron e2e）。本地复现：
+    `IMGW_TEST_PG_DSN=postgresql://... PYTHONPATH=src pytest tests/test_postgres_dual_backend.py`（未设置 `IMGW_TEST_PG_DSN` 时自动 skip）。
 
 ## 6. 扩展点
 

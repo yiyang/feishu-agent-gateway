@@ -44,7 +44,7 @@ kubectl -n im-gateway create secret generic im-gateway-secrets \
 kubectl apply -k deploy/k8s/
 ```
 
-> **多副本注意**：默认配置使用本地 SQLite（`RWO` PVC + 单副本滚动更新 `maxSurge: 0`）。若启用 HPA 多副本或需要多 Pod 并发消费队列，请改用 PostgreSQL 后端（`IMGW_STORAGE_BACKEND=postgres`、`IMGW_POSTGRES_DSN`）与共享对象存储。
+> **多副本注意**：默认配置使用本地 SQLite（`RWO` PVC + 单副本滚动更新 `maxSurge: 0`）。若启用 HPA 多副本或需要多 Pod 并发消费队列，请改用 PostgreSQL 后端（`IMGW_STORAGE_BACKEND=postgres`、`IMGW_POSTGRES_DSN`）与共享对象存储。PostgreSQL 模式下队列通过 `PGQueueRepository` 的 `SELECT ... FOR UPDATE SKIP LOCKED` 在多副本间安全领取任务；全部平台能力（类型化仓储、HITL 审批、Cron 定时调度、RBAC/ABAC、合规导出擦除、审计哈希链）均已启用，跨副本共享同一数据库状态。多副本部署建议将 Cron/审批等后台扫描任务保持短 tick（`IMGW_CRON_TICK_SECONDS`），`cron_jobs.next_run_at` 先推进再派发避免同一周期重复触发。
 
 ## 2. 健康检查与就绪探针
 

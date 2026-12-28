@@ -267,6 +267,12 @@ PG_DDL: tuple[str, ...] = (
         status TEXT NOT NULL, reply_preview TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
     )""",
     "CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_job_runs(job_id, started_at)",
+    """CREATE TABLE IF NOT EXISTS replay_jobs (
+        job_id TEXT PRIMARY KEY, filter_json TEXT NOT NULL, status TEXT NOT NULL,
+        total INTEGER NOT NULL DEFAULT 0, succeeded INTEGER NOT NULL DEFAULT 0,
+        failed INTEGER NOT NULL DEFAULT 0, dry_run INTEGER NOT NULL DEFAULT 0,
+        actor TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, finished_at TEXT
+    )""",
 )
 
 
@@ -285,55 +291,126 @@ def _load_psycopg() -> Any:
     return psycopg, dict_row
 
 
-class _PGCursorWrapper:
-    """Normalizes cursor results into dict rows and closes the cursor on fetch."""
+class PGRow(dict):
+    """Dict row that also supports integer/slice indexing (e.g. ``row[0]`` for COUNT)."""
 
-    def __init__(self, cursor: Any) -> None:
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, (int, slice)):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+class _PGCursorWrapper:
+    """Normalizes cursor results into PGRow rows and closes the cursor on fetch."""
+
+    def __init__(self, cursor: Any, *, is_empty: bool = False) -> None:
         self._cur = cursor
-        self.rowcount = int(getattr(cursor, "rowcount", -1))
+        self._is_empty = is_empty
+        self.rowcount = 0 if is_empty else int(getattr(cursor, "rowcount", -1))
+
+    @classmethod
+    def empty(cls) -> _PGCursorWrapper:
+        return cls(None, is_empty=True)
 
     def _close(self) -> None:
+        if self._cur is None:
+            return
         try:
             self._cur.close()
         except Exception:
             pass
 
-    def fetchone(self) -> dict[str, Any] | None:
+    def __del__(self) -> None:  # ensure temp .rowcount-only cursors don't linger server-side
+        self._close()
+
+    @property
+    def lastrowid(self) -> int | None:
+        if self._is_empty or self._cur is None:
+            return None
+        try:
+            val = getattr(self._cur, "lastrowid", None)
+            if val:
+                return int(val)
+        except Exception:
+            pass
+        # PostgreSQL sequence fallback: lastval() on the same underlying session
+        raw_conn = getattr(self._cur, "connection", None)
+        if raw_conn is None:
+            return None
+        c2 = raw_conn.cursor()
+        try:
+            c2.execute("SELECT lastval() AS lastval")
+            row = c2.fetchone()
+            if row is None:
+                return None
+            val = row["lastval"] if isinstance(row, dict) else row[0]
+            return int(val) if val is not None else None
+        finally:
+            try:
+                c2.close()
+            except Exception:
+                pass
+
+    def fetchone(self) -> PGRow | None:
+        if self._is_empty:
+            return None
         try:
             row = self._cur.fetchone()
             return self._convert(row)
         finally:
             self._close()
 
-    def fetchall(self) -> list[dict[str, Any]]:
+    def fetchall(self) -> list[PGRow]:
+        if self._is_empty:
+            return []
         try:
             return [self._convert(r) for r in self._cur.fetchall()]
         finally:
             self._close()
 
-    def _convert(self, row: Any) -> dict[str, Any] | None:
+    def _convert(self, row: Any) -> PGRow | None:
         if row is None:
             return None
-        if isinstance(row, dict):
+        if isinstance(row, PGRow):
             return row
+        if isinstance(row, dict):
+            return PGRow(row)
         if hasattr(row, "keys"):
-            return {k: row[k] for k in row.keys()}
+            return PGRow({k: row[k] for k in row.keys()})
         desc = getattr(self._cur, "description", None) or []
         names = [d[0] if isinstance(d, (tuple, list)) else getattr(d, "name", str(d)) for d in desc]
-        return dict(zip(names, row))
+        return PGRow(zip(names, row))
 
     def __getattr__(self, item: str) -> Any:
+        if item.startswith("_"):
+            raise AttributeError(item)
         return getattr(self._cur, item)
 
 
 class _PGConnection:
+    """Dialect-translating connection facade compatible with typed repositories."""
+
     def __init__(self, raw: Any) -> None:
         self.raw = raw
 
+    def commit(self) -> None:
+        self.raw.commit()
+
+    def rollback(self) -> None:
+        self.raw.rollback()
+
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> _PGCursorWrapper:
+        from im_gateway.storage.dialect import translate_pg_sql
+
+        pg_sql, is_noop = translate_pg_sql(sql)
+        if is_noop:
+            return _PGCursorWrapper.empty()
         cur = self.raw.cursor()
         try:
-            cur.execute(sql, tuple(params))
+            if params:
+                cur.execute(pg_sql, tuple(params))
+            else:
+                cur.execute(pg_sql)
         except Exception:
             try:
                 cur.close()
@@ -663,11 +740,55 @@ class PGQueueRepository:
                 (row["event_id"], row["channel"], row["chat_id"], row["handler"], row["payload"],
                  last_error[:1000], int(row["attempts"]), row.get("trace_id", ""), now_s),
             )
-            conn.execute(
-                "UPDATE event_queue SET status='dead', last_error=%s, updated_at=%s, lease_until=NULL WHERE id=%s",
-                (last_error[:500], now_s, queue_id),
-            )
+            # Match QueueRepository semantics: dead items live in dead_letters and are
+            # removed from event_queue so DLQ replay can re-enqueue the same event_id.
+            conn.execute("DELETE FROM event_queue WHERE id=%s", (queue_id,))
             return True
+
+    def retry_item(self, queue_id: int, *, reset_attempts: bool = True) -> bool:
+        now_s = datetime.now(UTC).isoformat()
+        with self.repo.connection() as conn:
+            if reset_attempts:
+                cur = conn.execute(
+                    "UPDATE event_queue SET status='pending', attempts=0, next_run_at=%s, lease_until=NULL, "
+                    "worker_id=NULL, updated_at=%s WHERE id=%s AND status IN ('dead','done','failed','pending','processing')",
+                    (now_s, now_s, queue_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE event_queue SET status='pending', next_run_at=%s, lease_until=NULL, worker_id=NULL, updated_at=%s WHERE id=%s",
+                    (now_s, now_s, queue_id),
+                )
+            return cur.rowcount > 0
+
+    def list_items(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        with self.repo.connection() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM event_queue WHERE status=%s ORDER BY id DESC LIMIT %s",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM event_queue ORDER BY id DESC LIMIT %s", (limit,)
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def cancel_chat(self, channel: str, chat_id: str) -> int:
+        with self.repo.connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM event_queue WHERE channel=%s AND chat_id=%s AND status='pending'",
+                (channel, chat_id),
+            )
+            return cur.rowcount
+
+    def extend_lease(self, queue_id: int, lease_seconds: float) -> None:
+        lease_until = (datetime.now(UTC) + timedelta(seconds=lease_seconds)).isoformat()
+        with self.repo.connection() as conn:
+            conn.execute(
+                "UPDATE event_queue SET lease_until=%s, updated_at=%s WHERE id=%s",
+                (lease_until, datetime.now(UTC).isoformat(), queue_id),
+            )
 
     def recover_expired_leases(self) -> int:
         now_s = datetime.now(UTC).isoformat()
@@ -682,7 +803,7 @@ class PGQueueRepository:
     def cleanup_done(self, before: datetime) -> int:
         with self.repo.connection() as conn:
             cur = conn.execute(
-                "DELETE FROM event_queue WHERE status IN ('done','dead') AND updated_at < %s",
+                "DELETE FROM event_queue WHERE status='done' AND updated_at < %s",
                 (before.isoformat(),),
             )
             return int(cur.rowcount)

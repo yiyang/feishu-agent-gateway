@@ -166,22 +166,19 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     if is_pg:
         repo: Any = PostgresRepository(cfg.postgres_dsn.get_secret_value(), pool_size=cfg.sqlite_pool_size * 2)
         repo.migrate()
-        queue_repo: Any = PGQueueRepository(repo)
-        archive_repo: ArchiveRepository | None = None
-        typed_sqlite = False
+        queue_repo: Any = PGQueueRepository(repo)  # native FOR UPDATE SKIP LOCKED for workers
     else:
         repo = SQLiteRepository(cfg.sqlite_path, pool_size=cfg.sqlite_pool_size)
         queue_repo = QueueRepository(repo)
-        typed_sqlite = True
-        archive_repo = ArchiveRepository(repo)
+    archive_repo: ArchiveRepository | None = ArchiveRepository(repo)
 
-    usage_repo = UsageRepository(repo) if typed_sqlite else None
-    reminder_repo = ReminderRepository(repo) if typed_sqlite else None
-    trace_repo = TraceRepository(repo) if typed_sqlite else None
-    dlq_repo = DeadLetterRepository(repo) if typed_sqlite else None
-    audit_chain = AuditChainRepository(repo) if typed_sqlite else None
-    alert_repo = AlertRepository(repo) if typed_sqlite else None
-    memory_repo = MemoryRepository(repo) if typed_sqlite else None
+    usage_repo = UsageRepository(repo)
+    reminder_repo = ReminderRepository(repo)
+    trace_repo = TraceRepository(repo)
+    dlq_repo = DeadLetterRepository(repo)
+    audit_chain = AuditChainRepository(repo)
+    alert_repo = AlertRepository(repo)
+    memory_repo = MemoryRepository(repo)
 
     # ---- Agent orchestration & runtime ----------------------------------
     profiles = ProfileRegistry(extra_file=cfg.agent_profiles_file)
@@ -256,7 +253,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     runtime.prompt_hook = _prompt_hook_bridge
 
-    pkg_manager = PluginPackageManager(plugin_root.parent / "plugin_packages") if typed_sqlite else None
+    pkg_manager = PluginPackageManager(plugin_root.parent / "plugin_packages")
 
     # ---- Media / voice pipeline ----------------------------------------
     media_storage = MediaStorage(data_dir / "media")
@@ -307,8 +304,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     health.register(HealthCheck("disk", health.disk_probe(data_dir), critical=False))
     health.register(HealthCheck("memory", health.memory_probe(), critical=False))
     health.register(HealthCheck("agents", health.agents_probe(orchestrator, require_default=False), critical=False))
-    if typed_sqlite and dlq_repo is not None:
-        health.register(HealthCheck("queue", health.queue_probe(queue_repo, dlq_repo=dlq_repo), critical=False))
+    health.register(HealthCheck("queue", health.queue_probe(queue_repo, dlq_repo=dlq_repo), critical=False))
 
     # ---- Alert manager -------------------------------------------------
     alert_manager = AlertManager(alert_repo=alert_repo, rules=default_alert_rules())
@@ -316,16 +312,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         alert_manager.register_http_notifier(cfg.alert_webhook_url, kind=cfg.alert_webhook_kind)
 
     # ---- Approval, ABAC & Cron platform services ------------------------
-    approval_service: ApprovalService | None = None
-    cron_store: CronJobStore | None = None
+    approval_service: ApprovalService | None = ApprovalService(
+        repo, hmac_key=cfg.master_key.get_secret_value() or "dev-approval-key",
+        audit_chain=audit_chain, default_ttl_seconds=cfg.approval_ttl_seconds,
+        approver_ids=cfg.approval_approver_ids, extra_patterns=cfg.approval_extra_patterns,
+    )
+    cron_store: CronJobStore | None = CronJobStore(repo)
     cron_runner: CronRunner | None = None
-    if typed_sqlite:
-        approval_service = ApprovalService(
-            repo, hmac_key=cfg.master_key.get_secret_value() or "dev-approval-key",
-            audit_chain=audit_chain, default_ttl_seconds=cfg.approval_ttl_seconds,
-            approver_ids=cfg.approval_approver_ids, extra_patterns=cfg.approval_extra_patterns,
-        )
-        cron_store = CronJobStore(repo)
     abac_engine = ABACEngine()
     if cfg.abac_policy_file and Path(cfg.abac_policy_file).exists():
         try:
@@ -583,22 +576,19 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         rate_limiter=rate_limiter, max_attempts=max(1, cfg.event_max_retries),
     )
 
-    scheduler: BackgroundScheduler | None = None
-    if typed_sqlite and reminder_repo is not None:
-        scheduler = BackgroundScheduler(
-            reminder_repo=reminder_repo, adapter_registry=adapters,
-            queue_repo=queue_repo, archive_repo=archive_repo, usage_repo=usage_repo,
-            trace_repo=trace_repo, compliance_repo=ComplianceRepository(repo), hook_bus=hook_bus,
-            tick_seconds=min(5.0, max(1.0, cfg.cron_tick_seconds)), retention_days_messages=90, retention_days_traces=7,
-            cron_runner=cron_runner, approval_service=approval_service,
-        )
+    scheduler = BackgroundScheduler(
+        reminder_repo=reminder_repo, adapter_registry=adapters,
+        queue_repo=queue_repo, archive_repo=archive_repo, usage_repo=usage_repo,
+        trace_repo=trace_repo, compliance_repo=ComplianceRepository(repo), hook_bus=hook_bus,
+        tick_seconds=min(5.0, max(1.0, cfg.cron_tick_seconds)), retention_days_messages=90, retention_days_traces=7,
+        cron_runner=cron_runner, approval_service=approval_service,
+    )
 
     # ---- Admin context & service ---------------------------------------
-    rbac_repo = RBACRepository(repo) if typed_sqlite else None
-    rbac_engine = RBACEngine(rbac_repo) if rbac_repo is not None else None
-    if rbac_engine is not None:
-        rbac_engine.ensure_default_roles()
-    compliance_service = ComplianceService(repo, audit_chain=audit_chain) if typed_sqlite else None
+    rbac_repo = RBACRepository(repo)
+    rbac_engine = RBACEngine(rbac_repo)
+    rbac_engine.ensure_default_roles()
+    compliance_service = ComplianceService(repo, audit_chain=audit_chain)
 
     admin_ctx = AdminContext(
         settings=cfg, repo=repo, orchestrator=orchestrator, runtime=runtime,

@@ -123,10 +123,8 @@ class AdminService:
     def __init__(self, ctx: AdminContext) -> None:
         self.ctx = ctx
         r = ctx.repo
-        self.queue_repo = QueueRepository(r) if not ctx.is_postgres else None
-        if self.queue_repo is None and not ctx.is_postgres:
-            self.queue_repo = QueueRepository(r)
-        self.dlq_repo = DeadLetterRepository(r) if not ctx.is_postgres else None
+        self.queue_repo = QueueRepository(r)
+        self.dlq_repo = DeadLetterRepository(r)
         self.archive_repo = ArchiveRepository(r)
         self.usage_repo = UsageRepository(r)
         self.memory_repo = MemoryRepository(r)
