@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import asyncio
-import json
 import sys
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -24,7 +21,7 @@ from im_gateway.agent.tokenizer import (
     cosine_similarity, estimate_tokens, hash_embedding, jaccard, tokenize_for_search,
 )
 from im_gateway.agent.tools import (
-    ToolRegistry, ToolSpec, build_default_tools, extract_tool_calls,
+    build_default_tools, extract_tool_calls,
     run_tool_loop, safe_eval_math, validate_json_schema,
 )
 from im_gateway.config.settings import Settings
@@ -379,7 +376,6 @@ print(json.dumps({'result': 'ECHO_REPLY len=' + str(len(p)), 'session_id': 'sess
 
     # Budget guard blocks when user exceeded turns
     ur = UsageRepository(repo)
-    from datetime import datetime
     for _ in range(3):
         ur.record(provider="claude", sender_id="u-budget")
     guard = BudgetGuard(ur, BudgetPolicy(max_turns_per_user_daily=3))

@@ -1,0 +1,26 @@
+[
+  {
+    "name": "code-tasks-to-codex",
+    "priority": 150,
+    "when": {"field": "text", "op": "regex", "value": "(?i)(重构|bugfix|code review|代码审查)"},
+    "handler": "agent",
+    "profile": "codex",
+    "weight": 100
+  },
+  {
+    "name": "long-doc-to-gemini",
+    "priority": 120,
+    "when": {"field": "text", "op": "contains", "value": "长文档"},
+    "handler": "agent",
+    "profile": "gemini-cli",
+    "weight": 100
+  },
+  {
+    "name": "admin-quick-ops",
+    "priority": 200,
+    "when": {"all": [{"field": "sender_id", "op": "startswith", "value": "ou_admin"}, {"field": "text", "op": "startswith", "value": "/"}]},
+    "handler": "agent",
+    "profile": "claude-code",
+    "weight": 100
+  }
+]

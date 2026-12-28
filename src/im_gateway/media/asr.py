@@ -6,7 +6,6 @@ import asyncio
 import wave
 from abc import ABC, abstractmethod
 from array import array
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 

@@ -1,0 +1,38 @@
+# Declarative headless agent profiles.
+# Placeholders allowed in command/session_flag/model_flag: {prompt} {prompt_file} {session} {model} {cwd}
+# prompt_mode: stdin | arg | file
+# output_format: text | json | jsonl
+profiles:
+  - name: claude-code-local
+    command: ["claude", "-p", "{prompt}", "--output-format", "json"]
+    prompt_mode: arg
+    output_format: json
+    reply_key: result
+    session_key: session_id
+    session_flag: "--resume {session}"
+    model_flag: "--model {model}"
+    description: Claude Code headless JSON output with session resume
+    timeout_seconds: 300
+
+  - name: codex-local
+    command: ["codex", "exec", "--json", "{prompt}"]
+    prompt_mode: arg
+    output_format: jsonl
+    reply_event: item.completed
+    reply_event_key: item.text
+    session_key: session_id
+    description: OpenAI Codex CLI JSONL stream
+    timeout_seconds: 300
+
+  - name: custom-script-agent
+    command: ["/usr/local/bin/my-agent", "--prompt-file", "{prompt_file}"]
+    prompt_mode: file
+    prompt_file_suffix: .md
+    output_format: text
+    description: Any custom executable reading prompt from a temporary file
+
+  - name: offline-echo
+    command: ["cat"]
+    prompt_mode: stdin
+    output_format: text
+    description: Zero-dependency smoke-test backend that echoes stdin back

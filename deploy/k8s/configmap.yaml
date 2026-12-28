@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: im-gateway-config
+  namespace: im-gateway
+data:
+  IMGW_ENVIRONMENT: "production"
+  IMGW_HOST: "0.0.0.0"
+  IMGW_PORT: "8000"
+  IMGW_STORAGE_BACKEND: "sqlite"
+  IMGW_SQLITE_PATH: "/app/data/im_gateway.db"
+  IMGW_AGENT_PROVIDER: "claude-code"
+  IMGW_AGENT_TIMEOUT_SECONDS: "300"
+  IMGW_WORKER_COUNT: "8"
+  IMGW_PLUGIN_SANDBOX_MODE: "inprocess"
+  IMGW_ENABLE_BUILTIN_PLUGINS: "true"
+  IMGW_LOG_LEVEL: "INFO"
+  IMGW_LOG_FORMAT: "json"
+  IMGW_AGENT_PROFILES_FILE: "/app/config/agent_profiles.yaml"
+  IMGW_POLICY_FILE: "/app/config/policy.yaml"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: im-gateway-rules
+  namespace: im-gateway
+data:
+  agent_profiles.yaml: |
+    profiles:
+      - name: offline-echo
+        command: ["cat"]
+        prompt_mode: stdin
+        output_format: text
+  policy.yaml: |
+    default_allow: true
+    rules:
+      - name: block-dangerous-slash
+        effect: deny
+        priority: 250
+        slash_commands: ["/exec", "/shell"]

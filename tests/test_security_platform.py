@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 
 from im_gateway.domain.enums import ChannelType
-from im_gateway.domain.events import EventEnvelope, OutboundMessage
+from im_gateway.domain.events import EventEnvelope
 from im_gateway.domain.messages import ChatMessage
 from im_gateway.domain.sessions import Session
-from im_gateway.security.compliance import ComplianceService, subject_pseudonym
+from im_gateway.security.compliance import ComplianceService
 from im_gateway.security.pii import PIIDetector, valid_cn_id, valid_luhn
 from im_gateway.security.policy import PolicyEngine, PolicyRule
 from im_gateway.security.rbac import RBACEngine, permission_matches

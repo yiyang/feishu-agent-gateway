@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
 import sys
 
 import pytest
 
-from im_gateway.agent.profiles import AgentProfile, ProfileRegistry
+from im_gateway.agent.profiles import AgentProfile
 from im_gateway.agent.provider import (
     AgentError,
     AgentExecutableNotFoundError,

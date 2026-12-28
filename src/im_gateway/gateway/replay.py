@@ -6,7 +6,7 @@ import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from im_gateway.domain.enums import ChannelType
 from im_gateway.domain.events import EventEnvelope

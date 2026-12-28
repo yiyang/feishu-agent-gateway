@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
-from im_gateway.domain.enums import ChannelType
 from im_gateway.domain.events import EventEnvelope
 
 

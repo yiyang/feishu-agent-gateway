@@ -1,0 +1,38 @@
+# Access control policy evaluated before enqueueing messages.
+# Higher priority rules are evaluated first; first match wins.
+default_allow: true
+rules:
+  - name: allow-internal-admins
+    effect: allow
+    priority: 300
+    sender_ids: ["ou_admin_*"]
+    description: Admin senders bypass general restrictions
+
+  - name: deny-dangerous-slash
+    effect: deny
+    priority: 250
+    slash_commands: ["/exec", "/shell", "/sudo"]
+    reason: 禁止通过聊天执行宿主机命令
+
+  - name: deny-off-hours-non-admin
+    effect: deny
+    priority: 120
+    start_hour: 22
+    end_hour: 7
+    timezone: Asia/Shanghai
+    sender_ids: ["ou_guest_*"]
+    reason: 访客账号 22:00-07:00 禁止使用
+
+  - name: deny-office-network-only-sensitive
+    effect: deny
+    priority: 110
+    channels: ["feishu"]
+    text_regex: "(?i)( payroll | 薪资明细 )"
+    cidrs: ["0.0.0.0/0"]
+    reason: 敏感薪资话题默认拦截（内网策略可按 CIDR 调整）
+
+  - name: deny-oversized-input
+    effect: deny
+    priority: 100
+    max_text_chars: 20000
+    reason: 单条输入超过 20000 字符，请先总结后分段发送

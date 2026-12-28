@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 
@@ -19,7 +18,6 @@ from im_gateway.observability.alerts import (
 from im_gateway.observability.health import HealthCheck, HealthService
 from im_gateway.observability.metrics import MetricsRegistry
 from im_gateway.observability.otel import (
-    SpanData,
     Tracer,
     extract_trace_context,
     parse_traceparent,

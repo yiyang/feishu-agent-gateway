@@ -10,13 +10,10 @@ import pytest
 from im_gateway.domain.enums import ChannelType, MessageType
 from im_gateway.domain.events import OutboundMessage
 from im_gateway.im.dingtalk.client import DingTalkClient, sign_dingtalk, verify_dingtalk
-from im_gateway.im.feishu.client import FeishuClient
 from im_gateway.im.registry import AdapterRegistry, DEFAULT_CAPABILITIES
 from im_gateway.im.slack.client import SlackClient, slack_signature, verify_slack_signature
 from im_gateway.im.wecom.client import WeComClient
 from im_gateway.im.wecom.crypto import WeComCrypto, WeComCryptoError, sha1_signature
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.padding import PKCS7
 
 import secrets
 
@@ -202,7 +199,6 @@ async def test_slack_post_and_update_http() -> None:
 
 def test_adapter_registry_and_capabilities() -> None:
     reg = AdapterRegistry()
-    feishu = FeishuClient.__new__(FeishuClient)  # lightweight stub check via real class below
     assert ChannelType.FEISHU in DEFAULT_CAPABILITIES
     assert DEFAULT_CAPABILITIES[ChannelType.FEISHU].supports_card_update
     s = SlackClient()

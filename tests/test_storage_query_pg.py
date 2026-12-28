@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -12,9 +11,7 @@ from im_gateway.domain.events import EventEnvelope, OutboundMessage
 from im_gateway.domain.sessions import Session
 from im_gateway.storage.base import Repository
 from im_gateway.storage.postgres import (
-    PG_DDL,
     PGQueueRepository,
-    PostgresDriverError,
     PostgresRepository,
 )
 from im_gateway.storage.query import (
@@ -22,7 +19,6 @@ from im_gateway.storage.query import (
     PostgresDialect,
     QueryBuildError,
     QueryBuilder,
-    SQLiteDialect,
     builder_for,
 )
 from im_gateway.storage.sqlite import SQLiteRepository
@@ -200,12 +196,10 @@ def test_pg_queue_repository_skip_locked_and_tx_rollback() -> None:
         return raw
 
     pg = PostgresRepository("postgresql://u:p@localhost/db", _connector=connector)
-    q = PGQueueRepository(pg)
     ev = EventEnvelope(event_id="qe1", channel=ChannelType.FEISHU, event_type="im.message", chat_id="c1", sender_id="u1", text="hi")
 
     r = connector("")
     r.next_rowcount = 1
-    from im_gateway.storage.postgres import _PGConnection
 
     pg_q1 = PostgresRepository("postgresql://u:p@localhost/db", pool_size=1, _connector=lambda dsn: r)
     q1 = PGQueueRepository(pg_q1)

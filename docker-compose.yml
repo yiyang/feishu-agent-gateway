@@ -1,0 +1,105 @@
+name: im-gateway
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: im-gateway:1.0.0
+    restart: unless-stopped
+    ports:
+      - "${IMGW_PUBLISH_PORT:-8000}:8000"
+    environment:
+      IMGW_ENVIRONMENT: ${IMGW_ENVIRONMENT:-development}
+      IMGW_HOST: 0.0.0.0
+      IMGW_PORT: 8000
+      IMGW_MASTER_KEY: "${IMGW_MASTER_KEY:?IMGW_MASTER_KEY is required}"
+      IMGW_FEISHU_APP_ID: ${IMGW_FEISHU_APP_ID:-}
+      IMGW_FEISHU_APP_SECRET: ${IMGW_FEISHU_APP_SECRET:-}
+      IMGW_FEISHU_VERIFICATION_TOKEN: ${IMGW_FEISHU_VERIFICATION_TOKEN:-}
+      IMGW_FEISHU_ENCRYPT_KEY: ${IMGW_FEISHU_ENCRYPT_KEY:-}
+      IMGW_AGENT_PROVIDER: ${IMGW_AGENT_PROVIDER:-custom-stdio}
+      IMGW_AGENT_FALLBACK_CHAIN: ${IMGW_AGENT_FALLBACK_CHAIN:-["custom-stdio"]}
+      IMGW_AGENT_PROFILES_FILE: /app/config/agent_profiles.yaml
+      IMGW_POLICY_FILE: /app/config/policy.yaml
+      IMGW_ADMIN_TOKEN: "${IMGW_ADMIN_TOKEN:?IMGW_ADMIN_TOKEN is required}"
+      IMGW_OTLP_ENDPOINT: ${IMGW_OTLP_ENDPOINT:-}
+      IMGW_ALERT_WEBHOOK_URL: ${IMGW_ALERT_WEBHOOK_URL:-}
+      IMGW_ALERT_WEBHOOK_KIND: ${IMGW_ALERT_WEBHOOK_KIND:-generic}
+    volumes:
+      - gateway-data:/app/data
+      - ./deploy/agent_profiles.example.yaml:/app/config/agent_profiles.yaml:ro
+      - ./deploy/policy.example.yaml:/app/config/policy.yaml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - imgw-net
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PG_USER:-imgw}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-imgw_dev_password}
+      POSTGRES_DB: ${PG_DB:-imgw}
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=256MB"]
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "${PG_PUBLISH_PORT:-5432}:5432"
+    networks:
+      - imgw-net
+
+  prometheus:
+    image: prom/prometheus:v2.53.1
+    profiles: ["observability"]
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prom-data:/prometheus
+    ports:
+      - "${PROM_PUBLISH_PORT:-9090}:9090"
+    networks:
+      - imgw-net
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    profiles: ["observability"]
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin_change_me}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deploy/grafana/dashboard.json:/var/lib/grafana/dashboards/im-gateway.json:ro
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "${GRAFANA_PUBLISH_PORT:-3000}:3000"
+    networks:
+      - imgw-net
+
+volumes:
+  gateway-data:
+  pg-data:
+  prom-data:
+  grafana-data:
+
+networks:
+  imgw-net:
+    driver: bridge

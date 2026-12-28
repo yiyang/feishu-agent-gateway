@@ -1,0 +1,38 @@
+groups:
+  - name: im-gateway-availability
+    rules:
+      - alert: GatewayDown
+        expr: up{job="im-gateway"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "im-gateway 实例不可达"
+          description: "Prometheus 连续 2 分钟无法抓取 {{ $labels.instance }} 指标。"
+
+      - alert: DeadLetterGrowing
+        expr: increase(imgw_gateway_dead_letters_total[10m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "死信队列 10 分钟内新增超过 5 条"
+          description: "请检查上游模型可用性并通过 Admin API 或 CLI 重投。"
+
+      - alert: QueueBacklogHigh
+        expr: imgw_queue_pending > 200
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "事件队列积压 pending > 200 持续 5 分钟"
+
+  - name: im-gateway-latency
+    rules:
+      - alert: AgentHandleLatencyP95High
+        expr: histogram_quantile(0.95, sum(rate(imgw_gateway_handle_seconds_bucket[5m])) by (le)) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "消息处理 P95 延迟超过 30 秒"

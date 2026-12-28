@@ -12,8 +12,8 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from dataclasses import dataclass
+from typing import Awaitable, Callable
 
 _SENTENCE_SPLIT = re.compile(r"([。！？!?；;\n]+)")
 

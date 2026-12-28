@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
 
 from im_gateway.domain.enums import ChannelType
 from im_gateway.domain.events import EventEnvelope, OutboundMessage

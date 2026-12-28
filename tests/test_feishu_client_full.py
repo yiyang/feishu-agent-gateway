@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import time
 
 import httpx
 import pytest
@@ -13,7 +12,6 @@ from im_gateway.domain.events import OutboundMessage
 from im_gateway.im.feishu.cards import CardBuilder
 from im_gateway.im.feishu.client import FeishuClient
 from im_gateway.im.feishu.parser import FeishuEventParser
-from im_gateway.im.feishu.errors import FeishuRateLimitError
 
 
 def _client(handler, **extra) -> FeishuClient:

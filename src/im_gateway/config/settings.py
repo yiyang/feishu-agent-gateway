@@ -183,7 +183,7 @@ class Settings(BaseSettings):
         """Return non-sensitive fingerprints suitable for startup logs."""
         def _fp(secret: SecretStr) -> str:
             raw = secret.get_secret_value()
-            return f"<unset>" if not raw else f"sha256:{__import__('hashlib').sha256(raw.encode()).hexdigest()[:12]}"
+            return "<unset>" if not raw else f"sha256:{__import__('hashlib').sha256(raw.encode()).hexdigest()[:12]}"
         return {
             "app_id": self.feishu_app_id or "<unset>",
             "app_secret": _fp(self.feishu_app_secret),

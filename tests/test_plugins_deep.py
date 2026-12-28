@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import zipfile
 from pathlib import Path
 
@@ -14,7 +13,6 @@ from im_gateway.plugins.builtin_catalog import install_builtin_plugins
 from im_gateway.plugins.hooks import HookBus
 from im_gateway.plugins.loader import PluginLoader
 from im_gateway.plugins.market import PackageSecurityError, PluginPackageManager
-from im_gateway.plugins.permissions import PluginManifest
 from im_gateway.plugins.subprocess_host import SandboxedPluginLoader, SubprocessPluginError
 
 

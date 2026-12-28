@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "im-gateway"
-version = "0.1.0"
-description = "Event-driven, sandboxable, observable IM Agent gateway (Feishu native)"
+version = "1.0.0"
+description = "Platform-grade multi-channel IM agent gateway with pluggable headless AI backends"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -22,6 +22,7 @@ dependencies = [
     "watchdog>=4,<7",
     "python-dotenv>=1,<2",
     "pyyaml>=6,<7",
+    "pillow>=10,<13",
 ]
 
 [project.optional-dependencies]

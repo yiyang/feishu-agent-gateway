@@ -8,9 +8,7 @@ handlers can map outcomes to channel-specific acknowledgements.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
-from im_gateway.domain.events import EventEnvelope
 from im_gateway.gateway.ratelimit import HierarchicalRateLimiter
 from im_gateway.gateway.rules import RuleEngine
 from im_gateway.gateway.worker import PersistentWorkerPool

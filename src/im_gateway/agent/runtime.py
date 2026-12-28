@@ -15,7 +15,7 @@ import asyncio
 import json
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from im_gateway.agent.context import ContextManager
 from im_gateway.agent.cost import BudgetGuard

@@ -12,7 +12,6 @@ import httpx
 import pytest
 from PIL import Image
 
-from im_gateway.domain.enums import ChannelType
 from im_gateway.media.asr import (
     ASRError, ASRProvider, FallbackASR, HTTPASRProvider, MockASRProvider,
     pcm_rms_energy, trim_silence_wav,
@@ -21,8 +20,8 @@ from im_gateway.media.image import make_thumbnail, parse_image_dimensions
 from im_gateway.media.pipeline import VoicePipeline, VoicePipelineError
 from im_gateway.media.probe import probe_media, probe_wav_pure
 from im_gateway.media.storage import MediaStorage, MediaStorageError, safe_filename, sniff_mime
-from im_gateway.media.transcode import TranscodeError, Transcoder
-from im_gateway.media.tts import FallbackTTS, HTTPTTSProvider, TTSProvider
+from im_gateway.media.transcode import Transcoder
+from im_gateway.media.tts import FallbackTTS, HTTPTTSProvider
 from im_gateway.domain.events import OutboundMessage
 from im_gateway.gateway.scheduler import BackgroundScheduler
 from im_gateway.storage.repositories import ReminderRepository

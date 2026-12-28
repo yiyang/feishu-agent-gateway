@@ -12,11 +12,11 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from im_gateway.config.settings import Settings
-from im_gateway.domain.enums import ChannelType, EventPriority, MessageType
+from im_gateway.domain.enums import ChannelType, MessageType
 from im_gateway.domain.events import EventEnvelope
 from im_gateway.gateway.dispatcher import EventDispatcher
 from im_gateway.gateway.router import Route, Router
-from im_gateway.im.feishu.crypto import FeishuCrypto, SignatureError
+from im_gateway.im.feishu.crypto import FeishuCrypto
 from im_gateway.im.feishu.parser import FeishuEventParser
 from im_gateway.storage.sqlite import SQLiteRepository
 

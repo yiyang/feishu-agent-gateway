@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from im_gateway.domain.enums import EventPriority
 from im_gateway.domain.events import EventEnvelope
 from im_gateway.gateway.router import Router
 from im_gateway.observability.logging import get_logger

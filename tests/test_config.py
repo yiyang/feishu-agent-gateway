@@ -12,7 +12,7 @@ from im_gateway.config.secrets import (
     redact,
     redact_mapping,
 )
-from im_gateway.config.settings import Settings, SettingsError
+from im_gateway.config.settings import Settings
 
 
 def test_settings_defaults_are_valid() -> None:

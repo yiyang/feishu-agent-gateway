@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Callable
+from typing import Callable
 
 from im_gateway.domain.enums import SessionState
 from im_gateway.domain.sessions import Session

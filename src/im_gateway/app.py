@@ -246,7 +246,6 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         asr_providers.append(HTTPASRProvider(
             base_url=cfg.asr_base_url, api_key=cfg.asr_api_key.get_secret_value(), provider_name="http-asr"
         ))
-    tts_backend = None
     if cfg.tts_base_url:
         tts_providers.append(HTTPTTSProvider(
             base_url=cfg.tts_base_url, api_key=cfg.tts_api_key.get_secret_value(),

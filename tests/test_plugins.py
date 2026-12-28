@@ -9,7 +9,7 @@ import pytest
 from im_gateway.domain.enums import ChannelType
 from im_gateway.domain.events import EventEnvelope
 from im_gateway.plugins.loader import PluginLoader
-from im_gateway.plugins.permissions import Permission, PermissionError, PluginManifest
+from im_gateway.plugins.permissions import Permission, PermissionError
 from im_gateway.plugins.sandbox import SandboxViolation, check_source
 from im_gateway.plugins.sdk import PluginContext
 

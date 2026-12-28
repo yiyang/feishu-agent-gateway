@@ -11,7 +11,6 @@ from pathlib import Path
 
 from im_gateway.agent.profiles import (
     AgentProfile,
-    OutputFormat,
     PromptMode,
     extract_reply_and_session,
 )
