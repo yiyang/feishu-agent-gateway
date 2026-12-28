@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -20,6 +22,7 @@ from im_gateway.gateway.router import Route, Router
 from im_gateway.im.feishu.client import FeishuClient
 from im_gateway.im.feishu.crypto import SignatureError
 from im_gateway.observability.logging import configure_logging, get_logger
+from im_gateway.plugins.loader import PluginLoader
 from im_gateway.observability.metrics import metrics
 from im_gateway.storage.sqlite import SQLiteRepository
 
@@ -45,15 +48,21 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     personas = PersonaRegistry()
     runtime = AgentRuntime(provider=provider, repo=repo, settings=cfg, personas=personas)
     feishu = FeishuClient(cfg)
+    plugin_root = cfg.agent_working_dir / "plugins" if cfg.agent_working_dir else Path("plugins")
+    plugins = PluginLoader(plugin_root)
+    plugins.reload_all()
 
     async def agent_handler(event: EventEnvelope) -> None:
-        result = await runtime.handle(event)
+        # Plugins intercept first (hot-reloadable, sandboxed); fall through to agent.
+        reply = await asyncio.to_thread(plugins.dispatch, event)
+        if reply is None:
+            reply = (await runtime.handle(event)).reply
         outbound = OutboundMessage(
             message_id=event.message_id,
             channel=event.channel,
             chat_id=event.chat_id,
             target_id=event.sender_id,
-            content=result.reply,
+            content=reply,
             format="markdown",
         )
         ok = await feishu.send(outbound)
@@ -92,6 +101,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     application.state.profiles = profiles
     application.state.runtime = runtime
     application.state.feishu = feishu
+    application.state.plugins = plugins
 
     @application.get("/")
     async def health() -> dict[str, object]:
