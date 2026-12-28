@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Iterator
+from typing import Any, Iterator
 
 
 @dataclass
@@ -56,11 +56,50 @@ class Counter:
             return dict(self._values)
 
 
+DEFAULT_LATENCY_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
+
+
+class Histogram:
+    """Cumulative-bucket histogram for Prometheus + quantile summaries."""
+
+    def __init__(self, buckets: tuple[float, ...] = DEFAULT_LATENCY_BUCKETS) -> None:
+        self.buckets = tuple(sorted(buckets))
+        self._counts = [0] * (len(self.buckets) + 1)
+        self._total = 0
+        self._sum = 0.0
+        self._lock = threading.Lock()
+
+    def observe(self, value: float) -> None:
+        with self._lock:
+            self._total += 1
+            self._sum += float(value)
+            for i, b in enumerate(self.buckets):
+                if value <= b:
+                    self._counts[i] += 1
+                    return
+            self._counts[-1] += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            cum = 0
+            bucket_counts: dict[str, int] = {}
+            for b, c in zip(self.buckets, self._counts[:-1]):
+                cum += c
+                bucket_counts[str(b)] = cum
+            return {
+                "count": self._total,
+                "sum": round(self._sum, 6),
+                "buckets": {**bucket_counts, "+Inf": self._total},
+            }
+
+
 class MetricsRegistry:
     def __init__(self) -> None:
         self._counters: dict[str, Counter] = {}
         self._timers: dict[str, Timer] = {}
+        self._histograms: dict[str, Histogram] = {}
         self._gauges: dict[str, float] = {}
+        self._gauges_meta: dict[str, tuple[str, str]] = {}
         self._lock = threading.Lock()
 
     def counter(self, name: str) -> Counter:
@@ -71,9 +110,17 @@ class MetricsRegistry:
         with self._lock:
             return self._timers.setdefault(name, Timer())
 
-    def gauge(self, name: str, value: float) -> None:
+    def histogram(self, name: str, buckets: tuple[float, ...] | None = None) -> Histogram:
+        with self._lock:
+            if name not in self._histograms:
+                self._histograms[name] = Histogram(buckets or DEFAULT_LATENCY_BUCKETS)
+            return self._histograms[name]
+
+    def gauge(self, name: str, value: float, *, help_text: str = "") -> None:
         with self._lock:
             self._gauges[name] = value
+            if help_text or name not in self._gauges_meta:
+                self._gauges_meta[name] = (help_text, "gauge")
 
     @contextmanager
     def timed(self, name: str) -> Iterator[None]:
@@ -87,6 +134,7 @@ class MetricsRegistry:
         return {
             "counters": {k: v.snapshot() for k, v in self._counters.items()},
             "timers": {k: v.summary() for k, v in self._timers.items()},
+            "histograms": {k: v.snapshot() for k, v in self._histograms.items()},
             "gauges": dict(self._gauges),
         }
 
