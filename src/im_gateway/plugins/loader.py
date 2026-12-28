@@ -9,7 +9,7 @@ from pathlib import Path
 
 from im_gateway.observability.logging import get_logger
 from im_gateway.plugins.permissions import PluginManifest
-from im_gateway.plugins.sandbox import check_source
+from im_gateway.plugins.sandbox import PluginSandbox, check_source
 from im_gateway.plugins.sdk import PluginBase, PluginContext
 
 logger = get_logger("plugins.loader")
@@ -22,9 +22,10 @@ class PluginLoadError(RuntimeError):
 class PluginLoader:
     """Loads plugins from ``<root>/<name>/plugin.yaml`` + ``<name>/<entry>``."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, sandbox: PluginSandbox | None = None) -> None:
         self.root = Path(root)
         self._lock = threading.RLock()
+        self._sandbox = sandbox or PluginSandbox()
         self._plugins: dict[str, PluginBase] = {}
         self._manifests: dict[str, PluginManifest] = {}
         self._contexts: dict[str, PluginContext] = {}
@@ -64,7 +65,7 @@ class PluginLoader:
             raise PluginLoadError(f"plugin '{manifest.name}' has no PluginBase subclass")
 
         ctx = PluginContext(manifest_permissions=set(manifest.permissions))
-        plugin.on_load(ctx)
+        self._sandbox.execute(plugin.on_load, ctx)
         with self._lock:
             self._plugins[manifest.name] = plugin
             self._manifests[manifest.name] = manifest
@@ -96,12 +97,13 @@ class PluginLoader:
     def dispatch(self, event: object) -> str | None:
         """Return the first plugin reply, or None to fall through."""
         with self._lock:
-            for name, plugin in self._plugins.items():
-                try:
-                    if plugin.can_handle(event):  # type: ignore[arg-type]
-                        return plugin.handle(event, self._contexts[name])  # type: ignore[arg-type]
-                except Exception as exc:
-                    logger.error("plugin_handle_failed", extra={"plugin": name, "error": str(exc)})
+            candidates = [(name, plugin, self._contexts[name]) for name, plugin in self._plugins.items()]
+        for name, plugin, ctx in candidates:
+            try:
+                if self._sandbox.execute(plugin.can_handle, event):
+                    return self._sandbox.execute(plugin.handle, event, ctx)
+            except Exception as exc:
+                logger.error("plugin_handle_failed", extra={"plugin": name, "error": str(exc)})
         return None
 
     def names(self) -> list[str]:
