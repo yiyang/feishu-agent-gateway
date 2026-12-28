@@ -146,3 +146,11 @@ Prometheus 告警规则位于 `deploy/prometheus/alerts.yml`（实例宕机、�
 - **审批通过后工具没有重复执行（符合预期）**：审批重放 envelope 的 HMAC 令牌只能被 `consume_once` 消费一次。重放执行日志可在审计链查 `agent.preapproved_tools_executed` 与 `agent.tool_approval_pending`；重复重放同一 envelope 会被投递“审批单已被消费”提示，不会再创建第二条提醒。
 - **工具结果返回“触发安全策略（疑似间接提示词注入）已拦截”**：`status=filtered`，说明工具抓取的网页/外部文本命中了指令覆盖/外泄/越狱特征（分数线 `IMGW_TOOL_OUTPUT_BLOCK_SCORE`，默认 2.5，比用户入站消息更严格）。可审计链事件 `security.tool.output_filtered` 查看工具名与命中信号，不建议对不可信网页源放宽该阈值。
 - **用户工具权限被拒（`status=denied`）**：检查 `IMGW_TOOL_GRANTED_PERMISSIONS` 是否遗漏对应权限点（支持 `tool:*` 通配），以及模型是否尝试在无用户身份上下文（如 cron 无人会话）中调用 `memory_search`。
+
+## 8. 知识库与检索排障
+
+- **检索结果不相关或漏召回**：知识库检索使用 CJK bigram + 非停用字单字混合词项（单字查询如「熵」也可命中）；若为 HTTP 嵌入模式，检查 `IMGW_KB_EMBEDDING_BASE_URL/_API_KEY`，嵌入调用失败会自动降级本地哈希嵌入并告警（新旧向量不可混用，重新入库即可）。用 `POST /admin/api/v1/kb/search` 观察 `score/cosine/bm25` 三项分量定位是词项层还是向量层问题。
+- **搜索明明有内容却返回 0 条**：先确认调用者身份可见性——`private` 集合仅 owner/Admin 可见，`scoped` 集合需 ACL `chat_ids/sender_ids/roles` 命中；再确认文档状态为 `ready`（解析/分块失败会停在 `failed`，`GET .../documents` 可见）。Agent 工具 `kb_search` 按当前消息发送者过滤，cron 等无用户身份场景只可见 `public` 集合。
+- **重导同一文档块数翻倍**：属正常版本替换前旧块清理时序问题或内容有改动（内容哈希不同触发 `updated` 动作）；如需彻底重建，删除文档后重导。相同内容哈希重复导入会跳过（`action=skipped`）不产生重复块。
+- **`/kb add` 命令无响应**：正文需在下一条消息中发送（含多段/代码块均可）；集合不存在时命令会直接提示；写权限不足（非 owner/Admin 且不在 `editors` ACL）返回 403。
+- **自动召回改变回答风格/长度**：`IMGW_KB_AUTO_RECALL=true` 会注入带引用编号的知识块（预算 `IMGW_KB_MAX_CONTEXT_CHARS`，默认 4500 字符），并附加来源页脚；回答中无效 `[S*]` 引用会被自动清洗。不需要溯源页脚时关掉该开关或只保留 `kb_search` 工具模式。

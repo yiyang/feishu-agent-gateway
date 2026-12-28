@@ -17,7 +17,7 @@ import asyncio
 import json
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +36,8 @@ from im_gateway.agent.provider import HeadlessAgentProvider
 from im_gateway.agent.runtime import AgentRuntime
 from im_gateway.agent.slash import parse_remind_when
 from im_gateway.agent.tool_governance import ToolGovernor, tool_fingerprint
-from im_gateway.agent.tools import build_default_tools, current_tool_event_var
+from im_gateway.agent.tools import ToolSpec, build_default_tools, current_tool_event_var
+from im_gateway.kb.service import KnowledgeBaseService
 from im_gateway.config.keyring import EnvelopeCipher, StaticKeyProvider
 from im_gateway.config.loader import load_settings
 from im_gateway.config.redaction import Redactor
@@ -137,6 +138,7 @@ class GatewayContainer:
     cron_runner: Any = None
     cron_store: Any = None
     abac_engine: Any = None
+    kb_service: Any = None
 
 
 def _build_adapters(cfg: Settings) -> AdapterRegistry:
@@ -261,11 +263,57 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             scan_outputs=cfg.tool_scan_outputs_for_injection,
             output_block_score=cfg.tool_output_block_score,
         )
+    kb_service: KnowledgeBaseService | None = None
+    if cfg.enable_kb:
+        kb_service = KnowledgeBaseService(
+            repo, settings=cfg,
+            default_chunk_chars=cfg.kb_default_chunk_chars,
+            default_chunk_overlap=cfg.kb_default_chunk_overlap,
+            max_document_chars=cfg.kb_max_document_chars,
+            default_top_k=cfg.kb_default_top_k,
+            max_context_chars=cfg.kb_max_context_chars,
+            auto_threat_scan=cfg.kb_threat_scan,
+        )
+        if tools is not None:
+            async def _kb_search_tool(args: dict[str, Any], context: Any = None) -> dict[str, Any]:
+                if kb_service is None:
+                    return {"results": [], "count": 0}
+                sender_id = (context.sender_id or "") if context is not None else ""
+                chat_id = (context.chat_id or "") if context is not None else ""
+                kres = await asyncio.to_thread(
+                    kb_service.search, args["query"],
+                    sender_id=sender_id, chat_id=chat_id,
+                    top_k=int(args.get("top_k") or cfg.kb_default_top_k),
+                    record_citations=False,
+                )
+                return {
+                    "count": kres["count"],
+                    "results": [
+                        {"label": h["label"], "title": h["title"], "heading": h["heading"],
+                         "snippet": h["snippet"], "score": h["score"]}
+                        for h in kres["hits"]
+                    ],
+                }
+
+            tools.register(ToolSpec(
+                name="kb_search",
+                description="在当前用户有权限访问的知识库中混合检索相关资料（返回标题、章节与内容片段）",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "maxLength": 300},
+                        "top_k": {"type": "integer", "minimum": 1, "maximum": 8},
+                    },
+                    "required": ["query"],
+                },
+                handler=_kb_search_tool, permission="kb:read", risk_level="low",
+            ))
+
     runtime = AgentRuntime(
         provider=provider, repo=repo, settings=cfg, personas=personas,
         orchestrator=orchestrator, memory_manager=memory_manager,
         tool_registry=tools, budget_guard=budget_guard, reminder_repo=reminder_repo,
-        max_tool_rounds=cfg.tool_max_rounds, tool_governor=tool_governor,
+        max_tool_rounds=cfg.tool_max_rounds, tool_governor=tool_governor, kb_service=kb_service,
     )
 
     # ---- Channels, rate limit & rules -----------------------------------
@@ -349,6 +397,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     # ---- Security guards -----------------------------------------------
     redactor = Redactor()
     threat = ThreatDetector(redactor=redactor)
+    if kb_service is not None:
+        kb_service.threat_scanner = threat
 
     def _attachment_threat_scan(text: str) -> tuple[str, bool]:
         ta = threat.inspect_inbound(text)
@@ -689,6 +739,23 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                         return
                     attachment_processor.apply_to_event(event, abundle)
 
+        # 5c. Optional automatic Knowledge Base recall (ACL-scoped, citation-verified)
+        kb_recall: dict[str, Any] | None = None
+        extra_ctx = ""
+        if kb_service is not None and cfg.kb_auto_recall and not event.text.strip().startswith("/"):
+            try:
+                kres = await asyncio.to_thread(
+                    kb_service.search, event.text,
+                    sender_id=event.sender_id, chat_id=event.chat_id,
+                    top_k=cfg.kb_default_top_k, event_id=event.event_id,
+                )
+                if kres["count"] > 0:
+                    kb_recall = kres
+                    extra_ctx = kres["context"]
+                    metrics.counter("kb.auto_recall_used").inc()
+            except Exception as exc:  # noqa: BLE001 - auxiliary recall never blocks core chat
+                logger.warning("kb_auto_recall_failed", extra={"error": str(exc)})
+
         # 6. Slash command hook interception
         command_reply: str | None = None
         if event.text.strip().startswith("/"):
@@ -738,7 +805,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                             event,
                             stream_delta_cb=card_sess.on_delta if started_card else None,
                             preapproved_tools=preapproved_tools or None,
+                            extra_context=extra_ctx,
                         )
+                        if kb_recall is not None and kb_service is not None and turn.handled_by == "agent":
+                            final_txt, stripped = kb_service.clean_answer_citations(turn.reply, kb_recall)
+                            if stripped:
+                                metrics.counter("kb.hallucinated_citations_stripped").inc(by=stripped)
+                            turn = replace(turn, reply=final_txt + "\n\n" + kb_recall["source_footer"])
                         scan = threat.scan_outbound(turn.reply, mask_pii=cfg.enable_pii_outbound_mask)
                         final_text = scan.sanitized_text
                         footer = f"profile={turn.provider} · {turn.elapsed_seconds:.1f}s" + (" · 已降级" if turn.fell_back else "")
@@ -765,8 +838,14 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                         return
 
             with tracer.span("agent.turn", kind="internal", trace_id=tid, attributes={"channel": event.channel.value, "profile": orchestrator.default_profile}):
-                turn = await runtime.handle(event, preapproved_tools=preapproved_tools or None)
+                turn = await runtime.handle(event, preapproved_tools=preapproved_tools or None, extra_context=extra_ctx)
             reply = turn.reply
+            if kb_recall is not None and kb_service is not None and turn.handled_by == "agent":
+                reply, stripped = kb_service.clean_answer_citations(reply, kb_recall)
+                if stripped:
+                    metrics.counter("kb.hallucinated_citations_stripped").inc(by=stripped)
+                if kb_recall["source_footer"]:
+                    reply = f"{reply}\n\n{kb_recall['source_footer']}"
             post_payload = await hook_bus.run("post_agent_reply", {"reply": reply, "user_text": event.text, "event_id": event.event_id})
             if isinstance(post_payload.get("reply"), str):
                 reply = post_payload["reply"]
@@ -823,7 +902,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         policy_engine=policy_engine, threat_detector=threat, redactor=redactor,
         runtime_state_path=data_dir / "admin_runtime_state.json",
         abac_engine=abac_engine, approval_service=approval_service,
-        cron_store=cron_store, cron_runner=cron_runner,
+        cron_store=cron_store, cron_runner=cron_runner, kb_service=kb_service,
     )
     admin_service = AdminService(admin_ctx)
     auth_manager = AdminAuthManager(cfg)
@@ -869,7 +948,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         alert_manager=alert_manager, admin_service=admin_service,
         auth_manager=auth_manager, agent_handler=agent_handler, keyring=keyring,
         approval_service=approval_service, cron_runner=cron_runner, cron_store=cron_store,
-        abac_engine=abac_engine,
+        abac_engine=abac_engine, kb_service=kb_service,
     )
     application.state.cron_runner = cron_runner
     application.state.cron_store = cron_store

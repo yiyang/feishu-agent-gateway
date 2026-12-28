@@ -39,6 +39,11 @@ from im_gateway.admin.schemas import (
     ApprovalDecideRequest,
     CronJobCreateRequest,
     CronJobUpdateRequest,
+    KBAttachmentIngestRequest,
+    KBCreateRequest,
+    KBIngestRequest,
+    KBSearchRequest,
+    KBUpdateRequest,
 )
 from im_gateway.agent.memory import MemoryManager
 from im_gateway.agent.slash import parse_remind_when
@@ -111,6 +116,7 @@ class AdminContext:
     approval_service: Any = None
     cron_store: Any = None
     cron_runner: Any = None
+    kb_service: Any = None
     started_at: float = field(default_factory=time.time)
 
     @property
@@ -728,6 +734,122 @@ class AdminService:
             "policy": governor.describe_policy() if governor is not None else None,
             "items": items,
         }
+
+    # ---- Knowledge Base & RAG --------------------------------------------
+
+    def _kb(self) -> Any:
+        if self.ctx.kb_service is None:
+            raise RuntimeError("知识库功能未启用（IMGW_ENABLE_KB=false）")
+        return self.ctx.kb_service
+
+    def list_kb_collections(self) -> dict[str, Any]:
+        kb = self._kb()
+        items = kb.kb_repo.list_collections(limit=500)
+        return {"enabled": True, "items": items, "count": len(items)}
+
+    def create_kb_collection(self, body: KBCreateRequest, *, actor: str = "admin") -> dict[str, Any]:
+        kb = self._kb()
+        col = kb.create_collection(
+            name=body.name, title=body.title, description=body.description,
+            visibility=body.visibility, owner_id=body.owner_id, acl=body.acl,
+            chunk_chars=body.chunk_chars, chunk_overlap=body.chunk_overlap, is_admin=True,
+        )
+        self._audit("admin.kb_collection_create", actor=actor, resource=col["collection_id"], detail={"name": col["name"], "visibility": col["visibility"]})
+        return col
+
+    def update_kb_collection(self, collection_ref: str, body: KBUpdateRequest, *, actor: str = "admin") -> dict[str, Any]:
+        kb = self._kb()
+        patch = body.model_dump(exclude_none=True)
+        updated = kb.kb_repo.update_collection(collection_ref, patch)
+        if updated is None:
+            raise KeyError(f"知识库不存在：{collection_ref}")
+        self._audit("admin.kb_collection_update", actor=actor, resource=updated["collection_id"], detail={"patch_keys": sorted(patch.keys())})
+        out = dict(updated)
+        if "chunk_chars" in patch or "chunk_overlap" in patch:
+            out["note"] = "分块参数仅影响后续导入或内容变更重新导入的文档"
+        return out
+
+    def delete_kb_collection(self, collection_ref: str, *, actor: str = "admin") -> dict[str, Any]:
+        kb = self._kb()
+        col = kb.kb_repo.get_collection(collection_ref)
+        if col is None:
+            raise KeyError(f"知识库不存在：{collection_ref}")
+        kb.kb_repo.delete_collection(col["collection_id"])
+        self._audit("admin.kb_collection_delete", actor=actor, resource=col["collection_id"], detail={"name": col["name"]})
+        return {"deleted": True, "collection_id": col["collection_id"], "name": col["name"]}
+
+    def list_kb_documents(
+        self, *, collection: str = "", status: str | None = None, search: str = "",
+        limit: int = 50, offset: int = 0,
+    ) -> dict[str, Any]:
+        kb = self._kb()
+        cid: str | None = None
+        if collection:
+            col = kb.kb_repo.get_collection(collection)
+            if col is None:
+                raise KeyError(f"知识库不存在：{collection}")
+            cid = col["collection_id"]
+        return kb.kb_repo.list_documents(collection_id=cid, status=status, search=search, limit=limit, offset=offset)
+
+    def get_kb_document(self, doc_ref: str) -> dict[str, Any] | None:
+        kb = self._kb()
+        doc = kb.kb_repo.get_document(doc_ref)
+        if doc is None:
+            return None
+        chunks = kb.kb_repo.list_document_chunks(doc["doc_id"], limit=200)
+        doc["chunks"] = [
+            {
+                "chunk_id": c["chunk_id"], "chunk_index": c["chunk_index"],
+                "heading": c["heading"], "start_char": c["start_char"],
+                "end_char": c["end_char"], "token_estimate": c["token_estimate"],
+                "text": c["text"][:2000], "metadata": c["metadata"],
+            }
+            for c in chunks
+        ]
+        return doc
+
+    def delete_kb_document(self, doc_ref: str, *, actor: str = "admin") -> dict[str, Any]:
+        res = self._kb().delete_document(doc_ref, is_admin=True)
+        self._audit("admin.kb_document_delete", actor=actor, resource=res["deleted_doc_id"], detail={"title": res["title"]})
+        return res
+
+    def ingest_kb_text(self, body: KBIngestRequest, *, actor: str = "admin") -> dict[str, Any]:
+        res = self._kb().ingest_text(
+            collection_ref=body.collection, title=body.title, text=body.text,
+            source_ref=body.source_ref, tags=body.tags, sender_id=actor, is_admin=True,
+            chunk_chars=body.chunk_chars, chunk_overlap=body.chunk_overlap,
+        )
+        self._audit("admin.kb_ingest", actor=actor, resource=res["doc_id"], detail={"collection": res["collection"], "chunks": res["chunks"], "action": res["action"]})
+        return res
+
+    def ingest_kb_attachment(self, body: KBAttachmentIngestRequest, *, actor: str = "admin") -> dict[str, Any]:
+        kb = self._kb()
+        row = self.attachment_repo.get(body.attachment_id)
+        if row is None:
+            raise KeyError(f"附件记录不存在或前缀有歧义：{body.attachment_id}")
+        if row.get("status") == "blocked":
+            # Security invariant: never bypass message-level prompt-injection block via KB ingest
+            self._audit("admin.kb_ingest_attachment_denied", actor=actor, resource=row["attachment_id"], outcome="deny", detail={"reason": "attachment blocked by security policy"})
+            raise PermissionError("该附件已被内容安全策略拦截，不能导入知识库")
+        storage_path = str(row.get("storage_path") or "")
+        p = Path(storage_path)
+        if not storage_path or not p.is_file():
+            raise KeyError("附件原始文件已不存在（可能已被配额或过期策略清理）")
+        data = p.read_bytes()
+        res = kb.ingest_bytes(
+            collection_ref=body.collection, data=data, filename=str(row.get("file_name") or "document.txt"),
+            title=body.title or str(row.get("file_name") or ""), source_ref=f"attachment:{row['attachment_id']}",
+            tags=["from-attachment"], sender_id=actor, is_admin=True,
+        )
+        res["attachment_id"] = row["attachment_id"]
+        self._audit("admin.kb_ingest_attachment", actor=actor, resource=res["doc_id"], detail={"attachment_id": row["attachment_id"], "chunks": res["chunks"], "action": res["action"]})
+        return res
+
+    def search_kb(self, body: KBSearchRequest) -> dict[str, Any]:
+        return self._kb().search(
+            body.query, collection_refs=body.collection_refs, top_k=body.top_k,
+            mmr=body.mmr, include_all=True, record_citations=False,
+        )
 
     def list_agents(self) -> dict[str, Any]:
         default_profile = self.ctx.orchestrator.default_profile if self.ctx.orchestrator else self.ctx.settings.agent_provider

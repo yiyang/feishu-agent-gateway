@@ -200,3 +200,47 @@ class ABACTestRequest(BaseModel):
     resource: dict[str, Any] = Field(default_factory=dict)
     roles: list[str] = Field(default_factory=list)
     client_ip: str = ""
+
+
+class KBCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    title: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=2000)
+    visibility: Literal["private", "public", "scoped"] = "private"
+    owner_id: str = Field(default="", max_length=128)
+    acl: dict[str, Any] = Field(default_factory=dict)
+    chunk_chars: int = Field(default=700, ge=50, le=10000)
+    chunk_overlap: int = Field(default=100, ge=0, le=2000)
+
+
+class KBUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    description: str | None = Field(default=None, max_length=2000)
+    visibility: Literal["private", "public", "scoped"] | None = None
+    acl: dict[str, Any] | None = None
+    chunk_chars: int | None = Field(default=None, ge=50, le=10000)
+    chunk_overlap: int | None = Field(default=None, ge=0, le=2000)
+    enabled: bool | None = None
+
+
+class KBIngestRequest(BaseModel):
+    collection: str = Field(min_length=1, max_length=80)
+    title: str = Field(min_length=1, max_length=200)
+    text: str = Field(min_length=1)
+    source_ref: str = Field(default="", max_length=300)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+    chunk_chars: int | None = Field(default=None, ge=50, le=10000)
+    chunk_overlap: int | None = Field(default=None, ge=0, le=2000)
+
+
+class KBAttachmentIngestRequest(BaseModel):
+    attachment_id: str = Field(min_length=4, max_length=64)
+    collection: str = Field(min_length=1, max_length=80)
+    title: str = Field(default="", max_length=200)
+
+
+class KBSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=500)
+    collection_refs: list[str] | None = None
+    top_k: int = Field(default=5, ge=1, le=20)
+    mmr: bool = True

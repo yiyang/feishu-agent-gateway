@@ -155,5 +155,13 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 | `GET` / `PUT /admin/api/v1/abac/rules` | `abac:read` / `abac:write` | 读取/热更新 ABAC 策略（非法规则自动回滚） |
 | `POST /admin/api/v1/abac/test` | `abac:read` | 模拟一次 ABAC 判定并返回命中规则解释 |
 | `GET /admin/api/v1/tools` | `agents:read` | 查看已注册网关工具、风险等级、权限点与当前治理策略（`allow`/`approve`/`deny`）及治理器配置 |
+| `GET` / `POST /admin/api/v1/kb/collections` | `kb:read` / `kb:write` | 知识库集合列表（含文档/块计数）/ 创建集合（校验名称唯一与 ACL 结构） |
+| `GET` / `PATCH` / `DELETE /admin/api/v1/kb/collections/{ref}` | `kb:read` / `kb:write` | 集合详情 / 更新可见性、ACL、分块参数、启停 / 级联删除集合及全部文档块 |
+| `GET /admin/api/v1/kb/collections/{ref}/documents` | `kb:read` | 集合内文档列表（分页，含状态与块数） |
+| `POST /admin/api/v1/kb/ingest` | `kb:write` | 文本导入（内容哈希幂等：相同跳过、不同版本替换），入库文本过注入扫描 |
+| `POST /admin/api/v1/kb/ingest/attachment` | `kb:write` | 从已处理附件导入（复用附件管线安全文档解析） |
+| `POST /admin/api/v1/kb/search` | `kb:read` | 混合检索（MMR 开关、top_k、集合过滤），按调用者身份 ACL 过滤 |
+| `DELETE /admin/api/v1/kb/documents/{id}` | `kb:write` | 删除单文档及其全部块 |
+| `GET /admin/api/v1/kb/documents/{id}/chunks` | `kb:read` | 查看文档全部块（含标题路径与原文偏移） |
 
 此外 `GET /sessions`、`GET /sessions/{channel}/{chat_id}`、`GET /messages`、`POST /compliance/export` 在传入非 bootstrap 调用方时会自动应用当前 ABAC 引擎进行行级过滤或 403 拒绝。详见 [高级自动化](advanced-automation.md)。

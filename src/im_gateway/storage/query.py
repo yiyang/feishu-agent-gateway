@@ -344,6 +344,10 @@ TABLE_SCHEMAS: dict[str, list[str]] = {
     "message_attachments": ["attachment_id", "event_id", "message_id", "channel", "chat_id", "sender_id", "file_name", "mime", "kind", "size_bytes", "sha256", "storage_path", "extracted_path", "char_count", "status", "error", "metadata_json", "created_at"],
     "usage_ledger": ["id", "ts", "channel", "chat_id", "sender_id", "provider", "model", "prompt_tokens", "completion_tokens", "cost_usd", "duration_ms", "status"],
     "reminders": ["id", "channel", "chat_id", "target_id", "text", "run_at", "repeat_seconds", "status", "created_by", "created_at"],
+    "kb_collections": ["collection_id", "name", "title", "description", "visibility", "owner_id", "acl_json", "chunk_chars", "chunk_overlap", "enabled", "doc_count", "chunk_count", "created_at", "updated_at"],
+    "kb_documents": ["doc_id", "collection_id", "source_ref", "title", "mime", "kind", "content_sha256", "size_chars", "chunk_count", "status", "error", "tags_json", "created_by", "created_at", "updated_at"],
+    "kb_chunks": ["chunk_id", "doc_id", "collection_id", "chunk_index", "heading", "text", "keywords", "start_char", "end_char", "token_estimate", "content_sha256", "embedding", "metadata_json", "created_at"],
+    "kb_citations": ["citation_id", "event_id", "chat_id", "sender_id", "collection_id", "doc_id", "chunk_id", "label", "score", "feedback", "created_at"],
 }
 
 

@@ -159,6 +159,20 @@ class Settings(BaseSettings):
     vision_api_key: SecretStr = Field(default=SecretStr(""))
     vision_model: str = "gpt-4o-mini"
 
+    # ---- Knowledge base / hybrid RAG -----------------------------------------
+    enable_kb: bool = True
+    kb_auto_recall: bool = False
+    kb_default_top_k: int = Field(default=4, ge=1, le=20)
+    kb_max_context_chars: int = Field(default=4500, ge=500, le=50_000)
+    kb_max_document_chars: int = Field(default=500_000, ge=1000, le=2_000_000)
+    kb_default_chunk_chars: int = Field(default=700, ge=50, le=10_000)
+    kb_default_chunk_overlap: int = Field(default=100, ge=0, le=2000)
+    kb_threat_scan: bool = True
+    kb_embedding_base_url: str = ""
+    kb_embedding_api_key: SecretStr = Field(default=SecretStr(""))
+    kb_embedding_model: str = "text-embedding-3-small"
+    kb_embedding_dims: int = Field(default=256, ge=32, le=4096)
+
     # ---- Streaming cards, human approval & cron --------------------------------
     enable_streaming_cards: bool = False
     streaming_card_interval_seconds: float = 1.2

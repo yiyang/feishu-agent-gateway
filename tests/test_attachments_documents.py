@@ -44,6 +44,7 @@ from im_gateway.media.storage import MediaStorage
 from im_gateway.security.compliance import ComplianceService
 from im_gateway.security.threat import ThreatDetector
 from im_gateway.storage.attachments import AttachmentRepository
+from im_gateway.storage.migrations import SCHEMA_VERSION
 from im_gateway.storage.repositories import ComplianceRepository
 from im_gateway.storage.sqlite import SQLiteRepository
 
@@ -640,7 +641,7 @@ def test_attachment_repository_and_compliance_file_erasure(tmp_path: Path):
     try:
         with repo.connection() as conn:
             v = conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()["value"]
-        assert int(v) == 5
+        assert int(v) == SCHEMA_VERSION == 6
 
         att_repo = AttachmentRepository(repo)
         r1 = _make_attachment_row("a" * 32, "1" * 64, tmp_path)

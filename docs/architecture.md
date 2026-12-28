@@ -52,10 +52,11 @@ im-gateway 是一个自包含的多渠道 IM → AI Agent 网关。它不绑定�
 | --- | --- | --- |
 | `app.py` | `build_app` / `GatewayContainer` | 组装全部组件、lifespan 启停、挂载 webhook 与健康/指标路由 |
 | `agent/` | `profiles.py`, `provider.py`, `orchestrator.py`, `runtime.py`, `memory.py`, `tokenizer.py`, `tools.py`, `tool_governance.py`, `context.py` | Profile 注册表、子进程驱动、降级链与熔断、运行时记忆/预算/FSM、BM25+哈希向量召回、网关级工具协议与权限/风险/HITL 审批/去重/输出防注入治理、token 精确预算与滚动压缩 |
+| `kb/` | `chunking.py`, `embeddings.py`, `repository.py`, `retrieval.py`, `service.py` | 结构感知分块（原文偏移不变量）、哈希/HTTP 嵌入、双后端知识仓储与 ACL 可见性过滤、BM25+向量 RRF 混合检索与引用溯源、知识库高层服务 |
 | `gateway/` | `worker.py`, `rules.py`, `ratelimit.py`, `replay.py`, `circuit.py`, `ingress.py`, `scheduler.py` | 持久队列 worker、路由规则、令牌桶限流、死信/归档重放、熔断器、提醒调度 |
 | `im/` | `feishu/`, `wecom/`, `dingtalk/`, `slack/` | 各平台签名/加解密/消息解析/回复投递与分段 |
 | `media/` | `attachments.py`, `documents.py`, `storage.py`, `pipeline.py`, `image.py`, `transcode.py`, `asr.py`, `tts.py` | 附件发现与跨端下载（SSRF 防护）、OOXML/PDF/文本/HTML/CSV 安全解析、CAS 媒体配额与 TTL、图片缩放、语音转写与合成 |
-| `storage/` | `sqlite.py`, `migrations.py`, `repositories.py`, `attachments.py`, `query.py`, `postgres.py`, `dialect.py` | WAL + 连接池、v1→v5 迁移、双后端类型化仓储（含附件元数据）、参数化安全 SQL 构造器、PG 方言桥与 `SKIP LOCKED` 队列 |
+| `storage/` | `sqlite.py`, `migrations.py`, `repositories.py`, `attachments.py`, `query.py`, `postgres.py`, `dialect.py` | WAL + 连接池、v1→v6 迁移（含知识库 4 表）、双后端类型化仓储（含附件元数据）、参数化安全 SQL 构造器、PG 方言桥与 `SKIP LOCKED` 队列 |
 | `plugins/` | `loader.py`, `hooks.py`, `sandbox.py`, `market.py`, `permissions.py`, `builtin_catalog.py` | 插件加载、9 种 Hook 总线、进程内受限 builtins 沙箱与子进程沙箱、版本化安装/回滚、8 个内置插件 |
 | `security/` | `rbac.py`, `policy.py`, `pii.py`, `compliance.py`, `threat.py`, `integrity.py` | RBAC、访问策略、PII 校验检测、合规导出/擦除/保留、提示注入与密钥扫描、哈希链与 HMAC 令牌 |
 | `observability/` | `metrics.py`, `prom.py`, `otel.py`, `health.py`, `alerts.py`, `tracing.py` | Counter/Histogram/Timer/Gauge、Prometheus 导出、W3C traceparent + OTLP 导出、健康探针、告警引擎与运维报告 |

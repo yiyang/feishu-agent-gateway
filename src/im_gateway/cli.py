@@ -36,13 +36,14 @@ approvals_app = typer.Typer(help="Human approval requests inspection and decisio
 cron_app = typer.Typer(help="Scheduled cron jobs management", no_args_is_help=True)
 attachments_app = typer.Typer(help="Inbound attachment metadata and extracted text", no_args_is_help=True)
 tools_app = typer.Typer(help="Gateway tool catalog and governance policy inspection", no_args_is_help=True)
+kb_app = typer.Typer(help="Knowledge base management and hybrid RAG search", no_args_is_help=True)
 
 for _sub, _name in [
     (keyring_app, "keyring"), (secrets_app, "secrets"), (audit_app, "audit"),
     (dlq_app, "dlq"), (sessions_app, "sessions"), (plugins_app, "plugins"),
     (rules_app, "rules"), (policy_app, "policy"), (compliance_app, "compliance"),
     (threat_app, "threat"), (approvals_app, "approvals"), (cron_app, "cron"),
-    (attachments_app, "attachments"), (tools_app, "tools"),
+    (attachments_app, "attachments"), (tools_app, "tools"), (kb_app, "kb"),
 ]:
     app.add_typer(_sub, name=_name)
 
@@ -1147,6 +1148,122 @@ def tools_list(
             "risk_level": spec.risk_level, "policy": gov.policy_for(spec),
         })
     _print_json({"enable_agent_tools": cfg.enable_agent_tools, "policy": gov.describe_policy(), "items": items})
+
+
+def _kb_service(sqlite_path: Path | None) -> tuple[Any, Any]:
+    from im_gateway.kb.service import KnowledgeBaseService
+
+    cfg = _settings(sqlite_path)
+    repo = _sqlite_repo(cfg)
+    return KnowledgeBaseService(repo, settings=cfg), repo
+
+
+@kb_app.command("collections")
+def kb_collections(sqlite_path: Path | None = typer.Option(None, "--db")) -> None:
+    """List all knowledge collections (operator view)."""
+    kb, repo = _kb_service(sqlite_path)
+    try:
+        _print_json({"items": kb.kb_repo.list_collections(limit=500)})
+    finally:
+        repo.close()
+
+
+@kb_app.command("create")
+def kb_create(
+    name: str = typer.Argument(...),
+    title: str = typer.Option("", "--title"),
+    visibility: str = typer.Option("private", "--visibility", help="private/public/scoped"),
+    owner_id: str = typer.Option("", "--owner-id"),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Create a knowledge collection."""
+    kb, repo = _kb_service(sqlite_path)
+    try:
+        _print_json(kb.create_collection(name=name, title=title, visibility=visibility, owner_id=owner_id, is_admin=True))
+    finally:
+        repo.close()
+
+
+@kb_app.command("docs")
+def kb_docs(
+    collection: str = typer.Option("", "--collection"),
+    limit: int = typer.Option(50, "--limit", min=1, max=500),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """List knowledge documents."""
+    kb, repo = _kb_service(sqlite_path)
+    try:
+        cid = None
+        if collection:
+            col = kb.kb_repo.get_collection(collection)
+            if col is None:
+                _print_json({"error": f"知识库不存在：{collection}"})
+                raise typer.Exit(code=1)
+            cid = col["collection_id"]
+        _print_json(kb.kb_repo.list_documents(collection_id=cid, limit=limit))
+    finally:
+        repo.close()
+
+
+@kb_app.command("ingest")
+def kb_ingest(
+    collection: str = typer.Argument(...),
+    file: Path | None = typer.Option(None, "--file", help="Local document file (PDF/DOCX/XLSX/PPTX/HTML/CSV/TXT...)"),
+    text: str = typer.Option("", "--text", help="Raw text to ingest (used when --file omitted)"),
+    title: str = typer.Option("", "--title"),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Ingest a local document file or raw text into a collection."""
+    kb, repo = _kb_service(sqlite_path)
+    try:
+        if file is not None:
+            if not file.is_file():
+                _print_json({"error": f"文件不存在：{file}"})
+                raise typer.Exit(code=1)
+            res = kb.ingest_bytes(
+                collection_ref=collection, data=file.read_bytes(), filename=file.name,
+                title=title or file.name, source_ref=f"cli-file:{file.resolve()}", is_admin=True,
+            )
+        elif text.strip():
+            res = kb.ingest_text(
+                collection_ref=collection, title=title or f"{collection} 文本", text=text,
+                source_ref="", is_admin=True,
+            )
+        else:
+            raise typer.BadParameter("必须提供 --file 或 --text")
+        _print_json(res)
+    finally:
+        repo.close()
+
+
+@kb_app.command("search")
+def kb_search_cli(
+    query: str = typer.Argument(...),
+    collection: str = typer.Option("", "--collection"),
+    top_k: int = typer.Option(5, "--top-k", min=1, max=20),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Run hybrid BM25 + vector RAG search across collections."""
+    kb, repo = _kb_service(sqlite_path)
+    try:
+        refs = [collection] if collection else None
+        res = kb.search(query, collection_refs=refs, top_k=top_k, include_all=True, record_citations=False)
+        _print_json({"query": query, "count": res["count"], "hits": res["hits"]})
+    finally:
+        repo.close()
+
+
+@kb_app.command("delete-doc")
+def kb_delete_doc(
+    doc_ref: str = typer.Argument(...),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Delete a knowledge document and its chunks."""
+    kb, repo = _kb_service(sqlite_path)
+    try:
+        _print_json(kb.delete_document(doc_ref, is_admin=True))
+    finally:
+        repo.close()
 
 
 if __name__ == "__main__":

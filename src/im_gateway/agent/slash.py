@@ -83,14 +83,24 @@ class SlashCommandEngine:
         reminder_repo: Any = None,
         cancel_cb: Callable[[str], bool] | None = None,
         profiles_fn: Callable[[], list[str]] | None = None,
+        kb_service: Any = None,
     ) -> None:
         self.personas = personas
         self.memory = memory_manager
+        self.kb_service = kb_service
         self.reminders = reminder_repo
         self.cancel_cb = cancel_cb
         self.profiles_fn = profiles_fn
         self._commands: dict[str, SlashCommand] = {}
         self._register_builtins()
+        if self.kb_service is not None:
+            async def _kb(args: list[str], ev: EventEnvelope, s: Session) -> str:
+                import asyncio
+
+                raw = args[0] if args else ""
+                return await asyncio.to_thread(self.kb_service.handle_slash, raw, ev)
+
+            self._register(SlashCommand("kb", "知识库检索与管理", "/kb <list|new|add|docs|search|del>", _kb))
 
     def _register(self, cmd: SlashCommand) -> None:
         self._commands[cmd.name] = cmd
@@ -112,7 +122,7 @@ class SlashCommandEngine:
         name = parts[0].lower() if parts and parts[0] else "help"
         rest = parts[1] if len(parts) > 1 else ""
         # Support /help subcommand or /cmd arg1 arg2
-        args = rest.split() if name not in ("jinshentan", "remember", "remind") else [rest.strip()] if rest.strip() else []
+        args = rest.split() if name not in ("jinshentan", "remember", "remind", "kb") else [rest.strip()] if rest.strip() else []
         cmd = self._commands.get(name)
         if cmd is None:
             return f"未知命令 `/{name}`。发送 `/help` 查看可用命令。"

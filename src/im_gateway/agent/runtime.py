@@ -79,6 +79,7 @@ class AgentRuntime:
         max_tool_rounds: int = 3,
         prompt_hook: Any = None,
         tool_governor: Any = None,
+        kb_service: Any = None,
     ) -> None:
         self._provider = provider
         self._repo = repo
@@ -97,6 +98,7 @@ class AgentRuntime:
         self.allowed_tools = allowed_tools
         self.max_tool_rounds = max_tool_rounds
         self.tool_governor = tool_governor
+        self.kb_service = kb_service
         self.prompt_hook = prompt_hook
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._chat_locks: dict[str, asyncio.Lock] = {}
@@ -107,6 +109,7 @@ class AgentRuntime:
             reminder_repo=reminder_repo,
             cancel_cb=self.cancel,
             profiles_fn=(lambda: orchestrator.registry.names()) if orchestrator else None,
+            kb_service=kb_service,
         )
 
     def cancel(self, chat_id: str) -> bool:
@@ -146,6 +149,7 @@ class AgentRuntime:
         *,
         stream_delta_cb: Any = None,
         preapproved_tools: list[dict[str, Any]] | None = None,
+        extra_context: str = "",
     ) -> TurnResult:
         """Process one inbound message event end-to-end (serialized per chat)."""
         lock = self._get_chat_lock(f"{event.channel.value}:{event.chat_id}")
@@ -153,7 +157,8 @@ class AgentRuntime:
         try:
             async with lock:
                 return await self._handle_inner(
-                    event, stream_delta_cb=stream_delta_cb, preapproved_tools=preapproved_tools
+                    event, stream_delta_cb=stream_delta_cb, preapproved_tools=preapproved_tools,
+                    extra_context=extra_context,
                 )
         finally:
             current_tool_event_var.reset(ctx_token)
@@ -164,6 +169,7 @@ class AgentRuntime:
         *,
         stream_delta_cb: Any = None,
         preapproved_tools: list[dict[str, Any]] | None = None,
+        extra_context: str = "",
     ) -> TurnResult:
         started = time.perf_counter()
         metrics.counter("agent.turns").inc(event.channel.value)
@@ -219,7 +225,7 @@ class AgentRuntime:
 
         try:
             assembled = self.context_manager.assemble(
-                session, event.text, subject_id=event.sender_id
+                session, event.text, extra_system=extra_context, subject_id=event.sender_id
             )
             prompt = assembled.prompt
             if self.prompt_hook is not None:

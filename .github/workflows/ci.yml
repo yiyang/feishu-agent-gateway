@@ -87,7 +87,7 @@ jobs:
         env:
           PYTHONPATH: src
           IMGW_TEST_PG_DSN: postgresql://imgw:imgw_test_pw@localhost:5432/imgw_test
-        run: python -m pytest -p no:pylama -v tests/test_postgres_dual_backend.py tests/test_attachments_documents.py tests/test_tool_governance.py
+        run: python -m pytest -p no:pylama -v tests/test_postgres_dual_backend.py tests/test_attachments_documents.py tests/test_tool_governance.py tests/test_kb_platform.py
 
   docker-build:
     name: Docker image build & smoke

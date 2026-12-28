@@ -41,9 +41,15 @@ from im_gateway.admin.schemas import (
     ApprovalDecideRequest,
     CronJobCreateRequest,
     CronJobUpdateRequest,
+    KBAttachmentIngestRequest,
+    KBCreateRequest,
+    KBIngestRequest,
+    KBSearchRequest,
+    KBUpdateRequest,
 )
 from im_gateway.admin.service import AdminService
 from im_gateway.admin.ui import render_console_html
+from im_gateway.kb.service import KnowledgeBaseError
 from im_gateway.observability.logging import get_logger
 
 logger = get_logger("admin.api")
@@ -77,6 +83,8 @@ def create_admin_router(
                     return res
                 except HTTPException:
                     raise
+                except KnowledgeBaseError as exc:
+                    raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
                 except KeyError as exc:
                     raise HTTPException(status_code=404, detail=str(exc.args[0] if exc.args else exc)) from exc
                 except PermissionError as exc:
@@ -309,6 +317,63 @@ def create_admin_router(
     @guarded("agents:read")
     async def list_tools() -> dict[str, Any]:
         return service.list_tools()
+
+    # ---- Knowledge base & hybrid RAG ---------------------------------
+    @router.get(f"{api_prefix}/kb/collections")
+    @guarded("memories:read")
+    async def list_kb_collections() -> dict[str, Any]:
+        return service.list_kb_collections()
+
+    @router.post(f"{api_prefix}/kb/collections")
+    @guarded("memories:write")
+    async def create_kb_collection(body: KBCreateRequest) -> dict[str, Any]:
+        return service.create_kb_collection(body)
+
+    @router.patch(f"{api_prefix}/kb/collections/{{collection_ref}}")
+    @guarded("memories:write")
+    async def update_kb_collection(collection_ref: str, body: KBUpdateRequest) -> dict[str, Any]:
+        return service.update_kb_collection(collection_ref, body)
+
+    @router.delete(f"{api_prefix}/kb/collections/{{collection_ref}}")
+    @guarded("memories:write")
+    async def delete_kb_collection(collection_ref: str) -> dict[str, Any]:
+        return service.delete_kb_collection(collection_ref)
+
+    @router.get(f"{api_prefix}/kb/documents")
+    @guarded("memories:read")
+    async def list_kb_documents(
+        collection: str = "", status: str | None = None, search: str = "",
+        limit: int = Query(default=50, ge=1, le=500), offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        return service.list_kb_documents(collection=collection, status=status, search=search, limit=limit, offset=offset)
+
+    @router.get(f"{api_prefix}/kb/documents/{{doc_ref}}")
+    @guarded("memories:read")
+    async def get_kb_document(doc_ref: str) -> dict[str, Any]:
+        data = service.get_kb_document(doc_ref)
+        if data is None:
+            raise HTTPException(status_code=404, detail="知识库文档不存在")
+        return data
+
+    @router.delete(f"{api_prefix}/kb/documents/{{doc_ref}}")
+    @guarded("memories:write")
+    async def delete_kb_document(doc_ref: str) -> dict[str, Any]:
+        return service.delete_kb_document(doc_ref)
+
+    @router.post(f"{api_prefix}/kb/ingest")
+    @guarded("memories:write")
+    async def ingest_kb_text(body: KBIngestRequest) -> dict[str, Any]:
+        return service.ingest_kb_text(body)
+
+    @router.post(f"{api_prefix}/kb/ingest-attachment")
+    @guarded("memories:write")
+    async def ingest_kb_attachment(body: KBAttachmentIngestRequest) -> dict[str, Any]:
+        return service.ingest_kb_attachment(body)
+
+    @router.post(f"{api_prefix}/kb/search")
+    @guarded("memories:read")
+    async def search_kb(body: KBSearchRequest) -> dict[str, Any]:
+        return service.search_kb(body)
 
     @router.post(f"{api_prefix}/agents/switch")
     @guarded("agents:write")
