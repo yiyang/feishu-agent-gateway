@@ -1,0 +1,27 @@
+# ABAC (Attribute-Based Access Control) data-scope policy example.
+# Set IMGW_ABAC_POLICY_FILE=/path/to/abac_policy.yaml to load at startup.
+# RBAC still gates endpoint permissions first; ABAC narrows WHICH rows a principal
+# can read on sessions/messages/compliance export. Bootstrap token bypasses ABAC
+# as an emergency break-glass superuser.
+default_allow: true
+rules:
+  - name: deny-secret-chats-for-non-breakglass
+    effect: deny
+    priority: 200
+    actions: ["sessions:*", "messages:*"]
+    when:
+      all:
+        - {field: "resource.chat_id", op: "startswith", value: "oc_secret_"}
+        - {not: {field: "principal.roles", op: "contains", value: "security-officer"}}
+
+  - name: office-hours-network-guard
+    effect: deny
+    priority: 180
+    actions: ["compliance:export"]
+    start_hour: 9
+    end_hour: 19
+    timezone: Asia/Shanghai
+    when:
+      field: "environment.ip"
+      op: "in_cidr"
+      value: "0.0.0.0/0"

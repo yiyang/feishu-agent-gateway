@@ -36,6 +36,11 @@ from im_gateway.admin.schemas import (
     SnapshotCreateRequest,
     SnapshotRollbackRequest,
     ThreatInspectRequest,
+    ABACRulesUpdateRequest,
+    ABACTestRequest,
+    ApprovalDecideRequest,
+    CronJobCreateRequest,
+    CronJobUpdateRequest,
 )
 from im_gateway.admin.service import AdminService
 from im_gateway.admin.ui import render_console_html
@@ -74,6 +79,8 @@ def create_admin_router(
                     raise
                 except KeyError as exc:
                     raise HTTPException(status_code=404, detail=str(exc.args[0] if exc.args else exc)) from exc
+                except PermissionError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from exc
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
                 except TimeoutError as exc:
@@ -143,13 +150,14 @@ def create_admin_router(
     async def list_sessions(
         channel: str | None = None, state: str | None = None, search: str = "",
         limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
+        _principal: Principal = Depends(guard.require(None)),
     ) -> dict[str, Any]:
-        return service.list_sessions(channel=channel, state=state, search=search, limit=limit, offset=offset)
+        return service.list_sessions(channel=channel, state=state, search=search, limit=limit, offset=offset, principal=_principal)
 
     @router.get(f"{api_prefix}/sessions/{{channel}}/{{chat_id}}")
     @guarded("sessions:read")
-    async def get_session(channel: str, chat_id: str) -> dict[str, Any]:
-        data = service.get_session(channel, chat_id)
+    async def get_session(channel: str, chat_id: str, _principal: Principal = Depends(guard.require(None))) -> dict[str, Any]:
+        data = service.get_session(channel, chat_id, principal=_principal)
         if data is None:
             raise HTTPException(status_code=404, detail="会话不存在")
         return data
@@ -175,10 +183,11 @@ def create_admin_router(
         channel: str | None = None, chat_id: str | None = None, sender_id: str | None = None,
         direction: str | None = None, search: str = "",
         limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
+        _principal: Principal = Depends(guard.require(None)),
     ) -> dict[str, Any]:
         return service.list_messages(
             channel=channel, chat_id=chat_id, sender_id=sender_id, direction=direction,
-            search=search, limit=limit, offset=offset,
+            search=search, limit=limit, offset=offset, principal=_principal,
         )
 
     # ---- Queue, events, DLQ, replay ---------------------------------
@@ -463,7 +472,7 @@ def create_admin_router(
     async def compliance_export(body: dict[str, Any] | None = None, _principal: Principal = Depends(guard.require(None))) -> JSONResponse:
         subject_id = (body or {}).get("subject_id", "")
         scope = (body or {}).get("scope", "all")
-        data = service.compliance_export(subject_id, scope, actor=_principal.subject)
+        data = service.compliance_export(subject_id, scope, actor=_principal.subject, principal=_principal)
         return JSONResponse(
             data,
             headers={"Content-Disposition": f'attachment; filename="export-{subject_id[:12]}.json"'},
@@ -496,5 +505,61 @@ def create_admin_router(
     @guarded("threat:read")
     async def threat_inspect(body: ThreatInspectRequest) -> dict[str, Any]:
         return service.threat_inspect(body)
+
+    # ---- Approvals, Cron jobs & ABAC -----------------------------------
+    @router.get(f"{api_prefix}/approvals")
+    @guarded("approvals:read")
+    async def list_approvals(status: str | None = None, limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+        return service.list_approvals(status=status, limit=limit)
+
+    @router.post(f"{api_prefix}/approvals/{{request_id}}/decide")
+    @guarded("approvals:write")
+    async def decide_approval(request_id: str, body: ApprovalDecideRequest, _principal: Principal = Depends(guard.require(None))) -> dict[str, Any]:
+        return await service.decide_approval(request_id, body, actor=_principal.subject)
+
+    @router.get(f"{api_prefix}/cron/jobs")
+    @guarded("cron:read")
+    async def list_cron_jobs(enabled_only: bool = False) -> dict[str, Any]:
+        return service.list_cron_jobs(enabled_only=enabled_only)
+
+    @router.post(f"{api_prefix}/cron/jobs")
+    @guarded("cron:write")
+    async def create_cron_job(body: CronJobCreateRequest, _principal: Principal = Depends(guard.require(None))) -> dict[str, Any]:
+        return service.create_cron_job(body, actor=_principal.subject)
+
+    @router.patch(f"{api_prefix}/cron/jobs/{{job_id}}")
+    @guarded("cron:write")
+    async def update_cron_job(job_id: str, body: CronJobUpdateRequest, _principal: Principal = Depends(guard.require(None))) -> dict[str, Any]:
+        return service.update_cron_job(job_id, body, actor=_principal.subject)
+
+    @router.delete(f"{api_prefix}/cron/jobs/{{job_id}}")
+    @guarded("cron:write")
+    async def delete_cron_job(job_id: str, _principal: Principal = Depends(guard.require(None))) -> dict[str, Any]:
+        return service.delete_cron_job(job_id, actor=_principal.subject)
+
+    @router.get(f"{api_prefix}/cron/jobs/{{job_id}}/runs")
+    @guarded("cron:read")
+    async def cron_job_runs(job_id: str, limit: int = Query(default=20, ge=1, le=200)) -> dict[str, Any]:
+        return service.cron_job_runs(job_id, limit=limit)
+
+    @router.post(f"{api_prefix}/cron/jobs/{{job_id}}/run")
+    @guarded("cron:write")
+    async def run_cron_job_now(job_id: str, _principal: Principal = Depends(guard.require(None))) -> dict[str, Any]:
+        return await service.run_cron_job_now(job_id, actor=_principal.subject)
+
+    @router.get(f"{api_prefix}/abac/rules")
+    @guarded("abac:read")
+    async def get_abac_rules() -> dict[str, Any]:
+        return service.get_abac_rules()
+
+    @router.put(f"{api_prefix}/abac/rules")
+    @guarded("abac:write")
+    async def update_abac_rules(body: ABACRulesUpdateRequest, _principal: Principal = Depends(guard.require(None))) -> dict[str, Any]:
+        return service.update_abac_rules(body, actor=_principal.subject)
+
+    @router.post(f"{api_prefix}/abac/test")
+    @guarded("abac:read")
+    async def test_abac(body: ABACTestRequest) -> dict[str, Any]:
+        return service.test_abac(body)
 
     return router

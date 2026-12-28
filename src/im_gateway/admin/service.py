@@ -34,6 +34,11 @@ from im_gateway.admin.schemas import (
     RoleCreateRequest,
     SimulateChatRequest,
     ThreatInspectRequest,
+    ABACRulesUpdateRequest,
+    ABACTestRequest,
+    ApprovalDecideRequest,
+    CronJobCreateRequest,
+    CronJobUpdateRequest,
 )
 from im_gateway.agent.memory import MemoryManager
 from im_gateway.agent.slash import parse_remind_when
@@ -101,6 +106,10 @@ class AdminContext:
     threat_detector: ThreatDetector | None = None
     redactor: Redactor = field(default_factory=Redactor)
     runtime_state_path: Path | None = None
+    abac_engine: Any = None
+    approval_service: Any = None
+    cron_store: Any = None
+    cron_runner: Any = None
     started_at: float = field(default_factory=time.time)
 
     @property
@@ -140,6 +149,38 @@ class AdminService:
         self._state = self._load_state()
         self._apply_saved_state()
 
+
+    # ==================================================================
+    # ABAC data-scope enforcement helpers
+    # ==================================================================
+    def _abac_active(self, principal: Any) -> bool:
+        return self.ctx.abac_engine is not None and principal is not None and getattr(principal, "via", "") != "bootstrap"
+
+    def _abac_check(self, action: str, resource: dict[str, Any], principal: Any = None, client_ip: str = "") -> None:
+        eng = self.ctx.abac_engine
+        if eng is None or principal is None:
+            return
+        if not self._abac_active(principal):
+            return  # emergency superuser escape hatch (documented)
+        dec = eng.authorize(
+            subject=getattr(principal, "subject", "unknown"),
+            action=action, resource=resource,
+            attributes={"via": getattr(principal, "via", ""), "scopes": list(getattr(principal, "scopes", None) or [])},
+            client_ip=client_ip or getattr(principal, "client_ip", ""),
+        )
+        if not dec.allowed:
+            self._audit("abac.denied", actor=getattr(principal, "subject", "unknown"), resource=action, outcome="deny")
+            raise PermissionError(f"ABAC 数据权限拒绝：{dec.reason}")
+
+    def _abac_filter_items(self, items: list[dict[str, Any]], action: str, mapper: Any, principal: Any = None, client_ip: str = "") -> list[dict[str, Any]]:
+        eng = self.ctx.abac_engine
+        if not self._abac_active(principal):
+            return items
+        return eng.filter_resources(
+            items, subject=getattr(principal, "subject", "unknown"), action=action,
+            attributes={"via": getattr(principal, "via", ""), "scopes": list(getattr(principal, "scopes", None) or [])},
+            client_ip=client_ip or getattr(principal, "client_ip", ""), resource_mapper=mapper,
+        )
     # ==================================================================
     # Runtime state persistence
     # ==================================================================
@@ -248,6 +289,7 @@ class AdminService:
     def list_sessions(
         self, *, channel: str | None = None, state: str | None = None,
         search: str = "", limit: int = 50, offset: int = 0,
+        principal: Any = None, client_ip: str = "",
     ) -> dict[str, Any]:
         qb = builder_for("sessions", postgres=self.ctx.is_postgres)
         if channel:
@@ -256,13 +298,16 @@ class AdminService:
             qb.where(F("state") == state)
         if search:
             qb.where(F("chat_id").contains(search))
-        qb.order_by(F("last_active_at").desc()).limit(limit).offset(max(0, offset))
+        if self._abac_active(principal):
+            qb.order_by(F("last_active_at").desc()).limit(2000).offset(0)
+        else:
+            qb.order_by(F("last_active_at").desc()).limit(limit).offset(max(0, offset))
         with self.ctx.repo.connection() as conn:
             page = qb.execute_page(conn)
-        items = []
+        all_items = []
         for row in page.items:
             s = self.ctx.repo.load_session(row["channel"], row["chat_id"])
-            items.append({
+            all_items.append({
                 **row,
                 "session_id": row["session_id"],
                 "persona": s.context.persona if s else "",
@@ -270,9 +315,17 @@ class AdminService:
                 "message_count": len(s.messages) if s else 0,
                 "summary_preview": (s.context.summary[:120] if s and s.context.summary else ""),
             })
-        return {**page.to_dict(), "items": items}
+        filtered = self._abac_filter_items(
+            all_items, "sessions:read",
+            lambda it: {"chat_id": it.get("chat_id", ""), "channel": it.get("channel", ""), "chat_type": it.get("chat_type", "")},
+            principal=principal, client_ip=client_ip,
+        )
+        sliced = filtered[offset:offset + limit]
+        out = {**page.to_dict(), "items": sliced, "total": len(filtered) if self._abac_active(principal) else page.total}
+        return out
 
-    def get_session(self, channel: str, chat_id: str) -> dict[str, Any] | None:
+    def get_session(self, channel: str, chat_id: str, *, principal: Any = None, client_ip: str = "") -> dict[str, Any] | None:
+        self._abac_check("sessions:read", {"chat_id": chat_id, "channel": channel}, principal=principal, client_ip=client_ip)
         s = self.ctx.repo.load_session(channel, chat_id)
         if s is None:
             return None
@@ -333,6 +386,7 @@ class AdminService:
         self, *, channel: str | None = None, chat_id: str | None = None,
         sender_id: str | None = None, direction: str | None = None,
         search: str = "", limit: int = 50, offset: int = 0,
+        principal: Any = None, client_ip: str = "",
     ) -> dict[str, Any]:
         qb = builder_for("message_archive", postgres=self.ctx.is_postgres)
         for col, val in (("channel", channel), ("chat_id", chat_id), ("sender_id", sender_id), ("direction", direction)):
@@ -341,10 +395,22 @@ class AdminService:
         if search:
             qb.where(F("content").contains(search))
         qb.select("row_id", "message_id", "channel", "chat_id", "sender_id", "direction", "msg_type", "content", "trace_id", "ts")
-        qb.order_by(F("row_id").desc()).limit(limit).offset(max(0, offset))
+        if self._abac_active(principal):
+            qb.order_by(F("row_id").desc()).limit(2000).offset(0)
+        else:
+            qb.order_by(F("row_id").desc()).limit(limit).offset(max(0, offset))
         with self.ctx.repo.connection() as conn:
             page = qb.execute_page(conn)
-        return page.to_dict()
+        data = page.to_dict()
+        filtered = self._abac_filter_items(
+            data.get("items", []), "messages:read",
+            lambda it: {k: it.get(k, "") for k in ("chat_id", "channel", "sender_id", "direction")},
+            principal=principal, client_ip=client_ip,
+        )
+        data["items"] = filtered[offset:offset + limit]
+        if self._abac_active(principal):
+            data["total"] = len(filtered)
+        return data
 
     # ==================================================================
     # Queue, events & DLQ
@@ -893,6 +959,98 @@ class AdminService:
         return {"cancelled": ok}
 
     # ==================================================================
+    # Approvals, Cron jobs & ABAC administration
+    # ==================================================================
+    def list_approvals(self, status: str | None = None, limit: int = 50) -> dict[str, Any]:
+        if self.ctx.approval_service is None:
+            return {"items": [], "enabled": False}
+        return {"items": self.ctx.approval_service.list_requests(status=status, limit=limit), "enabled": True}
+
+    async def decide_approval(self, request_id: str, req: ApprovalDecideRequest, *, actor: str = "admin") -> dict[str, Any]:
+        if self.ctx.approval_service is None:
+            raise RuntimeError("审批服务未启用")
+        dec = self.ctx.approval_service.decide(request_id, req.action, actor_id=actor, reason=req.reason)
+        requeued = False
+        if dec.ok and dec.status == "approved" and dec.request is not None and self.ctx.workers is not None:
+            env = self.ctx.approval_service.make_replay_envelope(dec.request)
+            if env is not None:
+                requeued = await self.ctx.workers.submit(env, handler="agent", max_attempts=2, dedup=False)
+        return {"ok": dec.ok, "status": dec.status, "message": dec.message, "requeued": requeued, "request": dec.request}
+
+    def list_cron_jobs(self, enabled_only: bool = False) -> dict[str, Any]:
+        if self.ctx.cron_store is None:
+            return {"items": [], "enabled": False}
+        items = self.ctx.cron_store.list(enabled_only=enabled_only)
+        return {"items": items, "enabled": True, "running_job_ids": self.ctx.cron_runner.running_job_ids() if self.ctx.cron_runner else []}
+
+    def create_cron_job(self, body: CronJobCreateRequest, *, actor: str = "admin") -> dict[str, Any]:
+        if self.ctx.cron_store is None:
+            raise RuntimeError("Cron 存储未启用（仅 SQLite 模式支持）")
+        data = body.model_dump()
+        data.pop("enabled", None)
+        row = self.ctx.cron_store.create(**data, enabled=body.enabled)
+        self._audit("admin.cron_create", actor=actor, resource=body.name, detail={"cron": body.cron_expr})
+        return row
+
+    def update_cron_job(self, job_id: str, body: CronJobUpdateRequest, *, actor: str = "admin") -> dict[str, Any]:
+        if self.ctx.cron_store is None:
+            raise RuntimeError("Cron 存储未启用")
+        patch = {k: v for k, v in body.model_dump().items() if v is not None}
+        row = self.ctx.cron_store.update(job_id, patch)
+        self._audit("admin.cron_update", actor=actor, resource=row["name"], detail=patch)
+        return row
+
+    def delete_cron_job(self, job_id: str, *, actor: str = "admin") -> dict[str, Any]:
+        if self.ctx.cron_store is None:
+            raise RuntimeError("Cron 存储未启用")
+        row = self.ctx.cron_store.get(job_id)
+        if row is None:
+            raise KeyError(f"未知 cron 任务: {job_id}")
+        self.ctx.cron_store.delete(job_id)
+        self._audit("admin.cron_delete", actor=actor, resource=row["name"])
+        return {"ok": True, "deleted": job_id}
+
+    def cron_job_runs(self, job_id: str, limit: int = 20) -> dict[str, Any]:
+        if self.ctx.cron_store is None:
+            raise RuntimeError("Cron 存储未启用")
+        if self.ctx.cron_store.get(job_id) is None:
+            raise KeyError(f"未知 cron 任务: {job_id}")
+        return {"items": self.ctx.cron_store.runs_for(job_id, limit=limit)}
+
+    async def run_cron_job_now(self, job_id: str, *, actor: str = "admin") -> dict[str, Any]:
+        if self.ctx.cron_runner is None:
+            raise RuntimeError("Cron 执行器未启用")
+        self._audit("admin.cron_trigger", actor=actor, resource=job_id)
+        return await self.ctx.cron_runner.trigger_now(job_id)
+
+    def get_abac_rules(self) -> dict[str, Any]:
+        eng = self.ctx.abac_engine
+        return eng.to_dict() if eng is not None else {"default_allow": True, "rules": []}
+
+    def update_abac_rules(self, body: ABACRulesUpdateRequest, *, actor: str = "admin") -> dict[str, Any]:
+        if self.ctx.abac_engine is None:
+            raise RuntimeError("ABAC 引擎未配置")
+        path = getattr(self.ctx.settings, "abac_policy_file", None)
+        old = self.ctx.abac_engine.to_dict()
+        try:
+            self.ctx.abac_engine.replace_rules(body.rules, default_allow=body.default_allow)
+            if path:
+                self.ctx.abac_engine.save_file(path)
+        except Exception:
+            self.ctx.abac_engine.replace_rules(old["rules"], default_allow=old["default_allow"])
+            raise
+        self._audit("admin.abac_update", actor=actor, detail={"rules": len(body.rules)})
+        return self.ctx.abac_engine.to_dict()
+
+    def test_abac(self, body: ABACTestRequest) -> dict[str, Any]:
+        if self.ctx.abac_engine is None:
+            return {"allowed": True, "effect": "allow", "matched_rule": "", "reason": "ABAC 引擎未配置"}
+        return self.ctx.abac_engine.explain(
+            subject=body.subject, action=body.action, resource=body.resource,
+            roles=body.roles, client_ip=body.client_ip,
+        )
+
+    # ==================================================================
     # Adapters, chat simulator, compliance & threat & policy
     # ==================================================================
     def adapters_info(self) -> dict[str, Any]:
@@ -947,7 +1105,8 @@ class AdminService:
             "handled_by": res.handled_by, "threat": threat_info, "policy": policy_info,
         }
 
-    def compliance_export(self, subject_id: str, scope: str = "all", *, actor: str = "admin") -> dict[str, Any]:
+    def compliance_export(self, subject_id: str, scope: str = "all", *, actor: str = "admin", principal: Any = None, client_ip: str = "") -> dict[str, Any]:
+        self._abac_check("compliance:export", {"subject_id": subject_id, "scope": scope}, principal=principal, client_ip=client_ip)
         return self.compliance.export_subject(subject_id, scope=scope)
 
     def compliance_erase(self, subject_id: str, scope: str, confirm: bool, reason: str, *, actor: str = "admin") -> dict[str, Any]:

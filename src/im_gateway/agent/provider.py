@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import json
 import os
 import shlex
+import signal
 import tempfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from im_gateway.agent.profiles import (
     AgentProfile,
+    OutputFormat,
     PromptMode,
+    _dig,
     extract_reply_and_session,
 )
 from im_gateway.observability.logging import get_logger
@@ -38,6 +45,36 @@ class AgentResult:
     profile: str
     elapsed_seconds: float
     stderr: str = ""
+
+
+async def _terminate_process_tree(proc: asyncio.subprocess.Process, *, grace_seconds: float = 2.0) -> None:
+    """Terminate a subprocess and its children (process group on POSIX)."""
+    if proc.returncode is not None:
+        return
+    try:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                proc.terminate()
+        else:  # pragma: no cover - non-posix
+            proc.terminate()
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
+    except TimeoutError:
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:  # pragma: no cover
+                proc.kill()
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except TimeoutError:
+            pass
 
 
 class HeadlessAgentProvider:
@@ -136,6 +173,7 @@ class HeadlessAgentProvider:
                     stderr=asyncio.subprocess.PIPE,
                     env=self._env(),
                     cwd=str(self.working_dir) if self.working_dir else None,
+                    start_new_session=(os.name == "posix"),
                 )
             except FileNotFoundError as exc:
                 raise AgentExecutableNotFoundError(
@@ -151,8 +189,7 @@ class HeadlessAgentProvider:
             async def _watch_cancel() -> None:
                 assert cancel_event is not None and proc is not None
                 await cancel_event.wait()
-                if proc.returncode is None:
-                    proc.terminate()
+                await _terminate_process_tree(proc)
 
             tasks: list[asyncio.Task[object]] = []
             comm_task = asyncio.create_task(_communicate())
@@ -163,9 +200,7 @@ class HeadlessAgentProvider:
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(comm_task, timeout=timeout)
             except TimeoutError as exc:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
+                await _terminate_process_tree(proc, grace_seconds=1.0)
                 raise AgentTimeoutError(
                     f"agent '{p.name}' timed out after {timeout}s"
                 ) from exc
@@ -206,3 +241,223 @@ class HeadlessAgentProvider:
                     os.remove(tmp_path)
                 except OSError:
                     pass
+
+    async def stream(
+        self,
+        prompt: str,
+        *,
+        session_id: str = "",
+        model: str = "",
+        on_delta: Callable[[str], Awaitable[None]] | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AgentResult:
+        """Run the agent and emit reply text incrementally as stdout arrives.
+
+        - ``text`` output: incremental UTF-8 safe decoding (no broken CJK chars).
+        - ``jsonl`` output: line-by-line parsing. Handles BOTH delta lines and
+          cumulative-snapshot lines (detects snapshot by prefix growth).
+        - ``json`` output: reads whole JSON then emits once (non-streaming CLI).
+
+        Raises ``AgentError`` on non-zero exit or cancel, ``AgentTimeoutError`` on timeout.
+        """
+        import time
+
+        started = time.perf_counter()
+        p = self.profile
+        timeout = p.timeout_seconds or self.default_timeout
+        tmp_path: str | None = None
+        proc: asyncio.subprocess.Process | None = None
+
+        try:
+            if p.prompt_mode is PromptMode.FILE:
+                fd, tmp_path = tempfile.mkstemp(prefix="imgw-prompt-", suffix=".txt")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(prompt)
+
+            argv = self._render_command(prompt, session_id, prompt_file=tmp_path or "", model=model)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdin=asyncio.subprocess.PIPE if p.prompt_mode is PromptMode.STDIN else asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=self._env(),
+                    cwd=str(self.working_dir) if self.working_dir else None,
+                    start_new_session=(os.name == "posix"),
+                )
+            except FileNotFoundError as exc:
+                raise AgentExecutableNotFoundError(
+                    f"agent executable '{argv[0]}' not found (profile '{p.name}')"
+                ) from exc
+
+            stderr_chunks: list[bytes] = []
+
+            async def _drain_stderr() -> None:
+                assert proc is not None and proc.stderr is not None
+                while True:
+                    chunk = await proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    if sum(len(c) for c in stderr_chunks) < 65536:
+                        stderr_chunks.append(chunk)
+
+            if proc.stdin is not None and p.prompt_mode is PromptMode.STDIN:
+                proc.stdin.write(prompt.encode("utf-8"))
+                await proc.stdin.drain()
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:  # pragma: no cover
+                    pass
+
+            stderr_task = asyncio.create_task(_drain_stderr())
+            accumulated = ""
+            pending_jsonl = bytearray()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+            async def _emit(delta_text: str) -> None:
+                nonlocal accumulated
+                if not delta_text:
+                    return
+                accumulated += delta_text
+                if on_delta is not None:
+                    await on_delta(delta_text)
+
+            def _ingest_line(raw_line: str) -> str:
+                """Return delta text from a JSONL line (empty string if none)."""
+                line = raw_line.strip()
+                if not line:
+                    return ""
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    # Non-JSON status/log line: only emit if profile is pure text stream
+                    return "" if p.output_format is OutputFormat.JSONL else line + "\n"
+                if not isinstance(obj, dict):
+                    return ""
+                # Prefer explicit event type match for JSONL profiles
+                if p.reply_event:
+                    if obj.get("type") != p.reply_event:
+                        # Some stream-json CLIs emit assistant message events with content blocks
+                        return _extract_nested_delta(obj, p, reply_event_only=False) if obj.get("type") in ("stream_event", "assistant") and p.name.startswith("claude") else ""
+                    key_path = p.reply_event_key or "text"
+                    val = _dig(obj, key_path)
+                    if val is None:
+                        val = obj.get("text") or obj.get("result")
+                    return str(val) if val is not None else ""
+                return _extract_nested_delta(obj, p, reply_event_only=False)
+
+            async def _consume_stdout() -> None:
+                assert proc is not None and proc.stdout is not None
+                if p.output_format is OutputFormat.TEXT:
+                    while True:
+                        piece = await proc.stdout.read(256)
+                        if not piece:
+                            break
+                        txt = decoder.decode(piece)
+                        await _emit(txt)
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        await _emit(tail)
+                elif p.output_format is OutputFormat.JSONL:
+                    while True:
+                        raw = await proc.stdout.readline()
+                        if not raw:
+                            break
+                        pending_jsonl.extend(raw)
+                        txt = _ingest_line(raw.decode("utf-8", errors="replace"))
+                        if not txt:
+                            continue
+                        # Snapshot vs delta heuristic: if new text extends accumulated text, diff it
+                        if accumulated and txt.startswith(accumulated) and len(txt) > len(accumulated):
+                            await _emit(txt[len(accumulated):])
+                        elif not accumulated:
+                            await _emit(txt)
+                        elif txt == accumulated:
+                            continue
+                        else:
+                            await _emit(txt)
+                else:  # JSON
+                    raw_all = await proc.stdout.read()
+                    pending_jsonl.extend(raw_all)
+                    reply, _ = extract_reply_and_session(raw_all.decode("utf-8", errors="replace"), p)
+                    await _emit(reply)
+
+            consume_task = asyncio.create_task(_consume_stdout())
+            cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+
+            wait_set = {consume_task} | ({cancel_task} if cancel_task is not None else set())
+            try:
+                done, _ = await asyncio.wait(
+                    wait_set, timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    raise AgentTimeoutError(f"agent '{p.name}' stream timed out after {timeout}s")
+                if cancel_task is not None and cancel_task in done and not consume_task.done():
+                    await _terminate_process_tree(proc)
+                    raise AgentError(f"agent '{p.name}' invocation cancelled")
+                # Consume raised an exception?
+                await consume_task
+                await asyncio.wait_for(proc.wait(), timeout=10)
+            except AgentError:
+                await _terminate_process_tree(proc)
+                raise
+            except TimeoutError as exc:
+                raise AgentTimeoutError(f"agent '{p.name}' exited but pipes did not close ({timeout}s)") from exc
+            finally:
+                for t in (consume_task, cancel_task, stderr_task):
+                    if t is not None and not t.done():
+                        t.cancel()
+                await asyncio.gather(consume_task, stderr_task, *([cancel_task] if cancel_task else []), return_exceptions=True)
+
+            stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+            if cancel_event is not None and cancel_event.is_set():
+                raise AgentError(f"agent '{p.name}' invocation cancelled")
+            if proc.returncode != 0:
+                raise AgentError(f"agent '{p.name}' exited with code {proc.returncode}: {stderr_text.strip()[:300]}")
+
+            raw_text = bytes(pending_jsonl).decode("utf-8", errors="replace")
+            _, parsed_sid = extract_reply_and_session(raw_text, p)
+            return AgentResult(
+                reply=accumulated.strip(),
+                session_id=parsed_sid or session_id,
+                profile=p.name,
+                elapsed_seconds=time.perf_counter() - started,
+                stderr=stderr_text[:500],
+            )
+        finally:
+            if proc is not None and proc.returncode is None:
+                await _terminate_process_tree(proc, grace_seconds=0.5)
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+
+def _extract_nested_delta(obj: dict[str, Any], p: AgentProfile, *, reply_event_only: bool) -> str:
+    """Extract text from a JSON object using configured keys and common CLI schemas."""
+    if p.reply_key:
+        v = _dig(obj, p.reply_key)
+        if v is not None:
+            return str(v)
+    # Claude Code stream-json deltas
+    if obj.get("type") == "stream_event":
+        ev = obj.get("event") or {}
+        if ev.get("type") == "content_block_delta":
+            d = ev.get("delta") or {}
+            if d.get("text"):
+                return str(d["text"])
+    # Codex / OpenAI style
+    for key in ("text", "result", "response", "content"):
+        v = obj.get(key)
+        if isinstance(v, str) and v:
+            return v
+    # Generic delta objects
+    d = obj.get("delta")
+    if isinstance(d, dict) and d.get("text"):
+        return str(d["text"])
+    if isinstance(d, str):
+        return d
+    return ""

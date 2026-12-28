@@ -86,4 +86,13 @@ claim (BEGIN IMMEDIATE, status='processing', lease_until=now+lease_seconds)
 
 - **新模型后端**：在 `agent_profiles.yaml` 声明一份 `AgentProfile` 即可，无需改代码；见 `docs/headless-profiles.md`。
 - **新 IM 渠道**：实现 `ChannelAdapter` 契约（`verify_and_parse` / `send`），并用 `im_gateway.testing.contract` 验证。
-- **插件**：继承 `PluginBase` 或在 `hooks` 中声明 Hook；通过 `PluginPackageManager` 进行版本化安装与回滚。
+- **插件**：继承 `PluginBase` 或在 `hooks` 中声明 Hook（`PluginLoader` 自动注册到 `HookBus` 并在禁用/重载时解绑）；通过 `PluginPackageManager` 进行版本化安装与回滚。
+
+## 7. 平台自动化与安全子系统（迁移版本 v4）
+
+在核心消息管道之外，网关还包含四个深度集成子系统（详见 [advanced-automation.md](advanced-automation.md)）：
+
+- **流式执行链路**：`HeadlessAgentProvider.stream`（增量 UTF-8 / JSONL 差分 / 进程组回收）→ `MultiAgentOrchestrator.complete_streaming`（仅未产出首字符前允许降级）→ `AgentRuntime.handle(stream_delta_cb=...)`（支持 `prompt_hook` 改写 prompt）→ 飞书 `StreamingCardSession`（句界分段 + 节流原地更新卡片 + 失败纯文本回退）。`BackgroundScheduler` 统一驱动提醒、cron 触发、审批过期与数据保留清理。
+- **人机审批闭环**：`security/approval.py`（`approval_requests` 表）在主链路策略检查后拦截高危命令，三路审批共用 CAS 状态机，HMAC 单次令牌重入持久队列。
+- **Cron 调度**：`gateway/cron.py`（`cron_jobs` / `cron_job_runs` 表）支持 5/6 字段、时区/DST、Vixie DOM/DOW 并集、misfire 与 overlap 策略及连续失败自动禁用。
+- **ABAC 数据权限**：`security/abac.py` 与 RBAC 叠加，在 `AdminService` 层对会话、消息和合规导出做行级过滤与 403 拦截（bootstrap 豁免）。

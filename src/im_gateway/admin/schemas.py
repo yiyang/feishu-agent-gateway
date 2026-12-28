@@ -155,3 +155,48 @@ class SimulateChatRequest(BaseModel):
 class ThreatInspectRequest(BaseModel):
     text: str = Field(default="", max_length=100000)
     direction: Literal["inbound", "outbound", "command"] = "inbound"
+
+
+class CronJobCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    cron_expr: str = Field(min_length=5, max_length=100)
+    channel: str = "feishu"
+    chat_id: str = Field(min_length=1, max_length=120)
+    prompt_text: str = Field(min_length=1, max_length=16000)
+    timezone: str = "Asia/Shanghai"
+    sender_id: str = "cron"
+    profile: str = ""
+    misfire_policy: Literal["catchup_once", "skip", "fire_all"] = "catchup_once"
+    overlap_policy: Literal["skip", "parallel"] = "skip"
+    enabled: bool = True
+    max_consecutive_failures: int = Field(default=5, ge=1, le=100)
+
+
+class CronJobUpdateRequest(BaseModel):
+    name: str | None = None
+    cron_expr: str | None = None
+    chat_id: str | None = None
+    channel: str | None = None
+    prompt_text: str | None = None
+    profile: str | None = None
+    enabled: bool | None = None
+    misfire_policy: str | None = None
+    overlap_policy: str | None = None
+
+
+class ApprovalDecideRequest(BaseModel):
+    action: Literal["approve", "reject"]
+    reason: str = Field(default="", max_length=500)
+
+
+class ABACRulesUpdateRequest(BaseModel):
+    rules: list[dict[str, Any]]
+    default_allow: bool | None = None
+
+
+class ABACTestRequest(BaseModel):
+    subject: str
+    action: str
+    resource: dict[str, Any] = Field(default_factory=dict)
+    roles: list[str] = Field(default_factory=list)
+    client_ip: str = ""

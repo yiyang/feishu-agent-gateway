@@ -16,6 +16,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from im_gateway.agent.context import ContextManager
 from im_gateway.agent.cost import BudgetGuard
@@ -70,6 +71,7 @@ class AgentRuntime:
         reminder_repo: object | None = None,
         allowed_tools: set[str] | None = None,
         max_tool_rounds: int = 3,
+        prompt_hook: Any = None,
     ) -> None:
         self._provider = provider
         self._repo = repo
@@ -87,6 +89,7 @@ class AgentRuntime:
         )
         self.allowed_tools = allowed_tools
         self.max_tool_rounds = max_tool_rounds
+        self.prompt_hook = prompt_hook
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._chat_locks: dict[str, asyncio.Lock] = {}
 
@@ -129,13 +132,13 @@ class AgentRuntime:
             self._chat_locks[chat_id] = asyncio.Lock()
         return self._chat_locks[chat_id]
 
-    async def handle(self, event: EventEnvelope) -> TurnResult:
+    async def handle(self, event: EventEnvelope, *, stream_delta_cb: Any = None) -> TurnResult:
         """Process one inbound message event end-to-end (serialized per chat)."""
         lock = self._get_chat_lock(f"{event.channel.value}:{event.chat_id}")
         async with lock:
-            return await self._handle_inner(event)
+            return await self._handle_inner(event, stream_delta_cb=stream_delta_cb)
 
-    async def _handle_inner(self, event: EventEnvelope) -> TurnResult:
+    async def _handle_inner(self, event: EventEnvelope, *, stream_delta_cb: Any = None) -> TurnResult:
         started = time.perf_counter()
         metrics.counter("agent.turns").inc(event.channel.value)
         session = self._get_or_create_session(event.channel, event.chat_id)
@@ -192,6 +195,13 @@ class AgentRuntime:
                 session, event.text, subject_id=event.sender_id
             )
             prompt = assembled.prompt
+            if self.prompt_hook is not None:
+                try:
+                    hooked_prompt = await self.prompt_hook(prompt, event)
+                    if isinstance(hooked_prompt, str) and hooked_prompt.strip():
+                        prompt = hooked_prompt
+                except Exception as exc:
+                    logger.warning("prompt_hook_failed", extra={"error": str(exc)})
             fallback_ctx = session.context.summary or self._recent_plain(session, 6)
 
             # 4. Complete via orchestrator (with fallback) or direct provider
@@ -218,6 +228,18 @@ class AgentRuntime:
                 full_prompt = text_prompt
                 if extra_system:
                     full_prompt = f"{extra_system}\n\n{text_prompt}"
+                if self.orchestrator is not None and stream_delta_cb is not None:
+                    res = await self.orchestrator.complete_streaming(
+                        full_prompt,
+                        stream_delta_cb,
+                        preferred_profile=preferred_profile,
+                        session_map=session_map,
+                        cancel_event=cancel,
+                        context_for_new_backend=fallback_ctx,
+                    )
+                    self._last_provider_used = res.profile
+                    self._last_fell_back = res.fell_back
+                    return res.reply
                 if self.orchestrator is not None:
                     res = await self.orchestrator.complete(
                         full_prompt,
@@ -229,11 +251,19 @@ class AgentRuntime:
                     self._last_provider_used = res.profile
                     self._last_fell_back = res.fell_back
                     return res.reply
-                result: AgentResult = await self._provider.complete(
-                    full_prompt,
-                    session_id=session_map.get(self._provider.profile.name, session.context.provider_conversation_id),
-                    cancel_event=cancel,
-                )
+                if stream_delta_cb is not None:
+                    result = await self._provider.stream(
+                        full_prompt,
+                        session_id=session_map.get(self._provider.profile.name, session.context.provider_conversation_id),
+                        on_delta=stream_delta_cb,
+                        cancel_event=cancel,
+                    )
+                else:
+                    result: AgentResult = await self._provider.complete(
+                        full_prompt,
+                        session_id=session_map.get(self._provider.profile.name, session.context.provider_conversation_id),
+                        cancel_event=cancel,
+                    )
                 session_map[self._provider.profile.name] = result.session_id
                 self._last_provider_used = result.profile
                 self._last_fell_back = False
@@ -241,6 +271,8 @@ class AgentRuntime:
 
             self._last_provider_used = preferred_profile or self._provider.profile.name
             self._last_fell_back = False
+            if self.tools is not None:
+                stream_delta_cb = None
             with metrics.timed("agent.complete"):
                 if self.tools is not None:
                     reply_text, _tool_results = await run_tool_loop(

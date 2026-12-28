@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MIGRATION_1 = (
     """
@@ -289,8 +289,73 @@ MIGRATION_3 = (
     """,
 )
 
+
+MIGRATION_4 = (
+    """
+    CREATE TABLE IF NOT EXISTS approval_requests (
+        request_id TEXT PRIMARY KEY,
+        event_id TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        requester_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'pending',
+        decided_by TEXT NOT NULL DEFAULT '',
+        decision_reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        expires_at TEXT NOT NULL,
+        card_message_id TEXT NOT NULL DEFAULT '',
+        consumed INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_approval_status ON approval_requests(status, expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_approval_chat ON approval_requests(chat_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS cron_jobs (
+        job_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        cron_expr TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+        channel TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL DEFAULT 'cron',
+        prompt_text TEXT NOT NULL,
+        profile TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        misfire_policy TEXT NOT NULL DEFAULT 'catchup_once',
+        overlap_policy TEXT NOT NULL DEFAULT 'skip',
+        max_consecutive_failures INTEGER NOT NULL DEFAULT 5,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_run_at TEXT,
+        next_run_at TEXT NOT NULL,
+        last_status TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_cron_jobs_due ON cron_jobs(enabled, next_run_at)",
+    """
+    CREATE TABLE IF NOT EXISTS cron_job_runs (
+        run_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        scheduled_for TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        reply_preview TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_job_runs(job_id, started_at)",
+)
+
 MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: MIGRATION_1,
     2: MIGRATION_2,
     3: MIGRATION_3,
+    4: MIGRATION_4,
 }

@@ -32,12 +32,14 @@ rules_app = typer.Typer(help="Routing rule validation", no_args_is_help=True)
 policy_app = typer.Typer(help="Access policy validation and evaluation", no_args_is_help=True)
 compliance_app = typer.Typer(help="Data subject export, erasure and retention", no_args_is_help=True)
 threat_app = typer.Typer(help="Prompt-injection and outbound secret scanning", no_args_is_help=True)
+approvals_app = typer.Typer(help="Human approval requests inspection and decision", no_args_is_help=True)
+cron_app = typer.Typer(help="Scheduled cron jobs management", no_args_is_help=True)
 
 for _sub, _name in [
     (keyring_app, "keyring"), (secrets_app, "secrets"), (audit_app, "audit"),
     (dlq_app, "dlq"), (sessions_app, "sessions"), (plugins_app, "plugins"),
     (rules_app, "rules"), (policy_app, "policy"), (compliance_app, "compliance"),
-    (threat_app, "threat"),
+    (threat_app, "threat"), (approvals_app, "approvals"), (cron_app, "cron"),
 ]:
     app.add_typer(_sub, name=_name)
 
@@ -911,6 +913,159 @@ def threat_scan(
     assessment = det.inspect_inbound(text)
     scan = det.scan_outbound(text)
     _print_json({"inbound": assessment.to_dict(), "outbound": scan.to_dict()})
+
+
+# =====================================================================
+# Human approvals & cron jobs (local SQLite operators)
+# =====================================================================
+
+
+def _approval_service_for(cfg: Any) -> Any:
+    from im_gateway.security.approval import ApprovalService
+
+    return ApprovalService(
+        _sqlite_repo(cfg),
+        hmac_key=cfg.master_key.get_secret_value() or "dev-approval-key",
+        default_ttl_seconds=cfg.approval_ttl_seconds,
+        approver_ids=cfg.approval_approver_ids,
+        extra_patterns=cfg.approval_extra_patterns,
+    )
+
+
+@approvals_app.command("list")
+def approvals_list(
+    status: str | None = typer.Option(None, "--status", help="pending/approved/rejected/expired"),
+    limit: int = typer.Option(30, "--limit"),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """List human-in-the-loop approval requests."""
+    svc = _approval_service_for(_settings(sqlite_path))
+    _print_json(svc.list_requests(status=status, limit=limit))
+
+
+def _decide_cli(ref: str, action: str, actor: str, reason: str, requeue: bool, sqlite_path: Path | None) -> None:
+    from im_gateway.storage.repositories import QueueRepository
+
+    cfg = _settings(sqlite_path)
+    svc = _approval_service_for(cfg)
+    dec = svc.decide(ref, action, actor_id=actor, reason=reason)
+    out: dict[str, Any] = {"ok": dec.ok, "status": dec.status, "message": dec.message}
+    if dec.ok and dec.status == "approved" and dec.request is not None:
+        if requeue:
+            env = svc.make_replay_envelope(dec.request)
+            repo = svc.store.repo
+            out["requeued"] = bool(
+                env is not None
+                and QueueRepository(repo).enqueue(env, handler="agent", record_dedup=False)
+            )
+        out["request_id"] = dec.request["request_id"]
+    _print_json(out)
+    if not dec.ok:
+        raise typer.Exit(code=1)
+
+
+@approvals_app.command("approve")
+def approvals_approve(
+    ref: str = typer.Argument(..., help="Full request_id or unique prefix"),
+    actor: str = typer.Option("cli-operator", "--actor"),
+    reason: str = typer.Option("CLI 批准", "--reason"),
+    requeue: bool = typer.Option(True, "--requeue/--no-requeue", help="Requeue approved request for execution"),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Approve a pending request (optionally requeueing it immediately)."""
+    _decide_cli(ref, "approve", actor, reason, requeue, sqlite_path)
+
+
+@approvals_app.command("reject")
+def approvals_reject(
+    ref: str = typer.Argument(..., help="Full request_id or unique prefix"),
+    actor: str = typer.Option("cli-operator", "--actor"),
+    reason: str = typer.Option("CLI 拒绝", "--reason"),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Reject a pending request."""
+    _decide_cli(ref, "reject", actor, reason, False, sqlite_path)
+
+
+@cron_app.command("list")
+def cron_list(
+    enabled_only: bool = typer.Option(False, "--enabled-only"),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """List persistent cron jobs."""
+    from im_gateway.gateway.cron import CronJobStore
+
+    store = CronJobStore(_sqlite_repo(_settings(sqlite_path)))
+    _print_json(store.list(enabled_only=enabled_only))
+
+
+@cron_app.command("add")
+def cron_add(
+    name: str = typer.Option(..., "--name"),
+    expr: str = typer.Option(..., "--expr", help="5 or 6 field cron expression"),
+    chat_id: str = typer.Option(..., "--chat-id"),
+    prompt: str = typer.Option(..., "--prompt"),
+    channel: str = typer.Option("feishu", "--channel"),
+    tz: str = typer.Option("Asia/Shanghai", "--tz"),
+    misfire: str = typer.Option("catchup_once", "--misfire"),
+    overlap: str = typer.Option("skip", "--overlap"),
+    profile: str = typer.Option("", "--profile"),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Create a persistent scheduled agent job."""
+    from im_gateway.gateway.cron import CronJobStore
+
+    store = CronJobStore(_sqlite_repo(_settings(sqlite_path)))
+    try:
+        row = store.create(
+            name=name, cron_expr=expr, channel=channel, chat_id=chat_id,
+            prompt_text=prompt, timezone=tz, profile=profile,
+            misfire_policy=misfire, overlap_policy=overlap,
+        )
+    except ValueError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    _print_json(row)
+
+
+@cron_app.command("update")
+def cron_update(
+    job_id: str = typer.Argument(...),
+    enable: bool | None = typer.Option(None, "--enable/--disable"),
+    expr: str | None = typer.Option(None, "--expr"),
+    prompt: str | None = typer.Option(None, "--prompt"),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Enable/disable or edit a cron job."""
+    from im_gateway.gateway.cron import CronJobStore
+
+    patch: dict[str, Any] = {}
+    if enable is not None:
+        patch["enabled"] = enable
+    if expr is not None:
+        patch["cron_expr"] = expr
+    if prompt is not None:
+        patch["prompt_text"] = prompt
+    store = CronJobStore(_sqlite_repo(_settings(sqlite_path)))
+    try:
+        _print_json(store.update(job_id, patch))
+    except (KeyError, ValueError) as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+
+@cron_app.command("remove")
+def cron_remove(
+    job_id: str = typer.Argument(...),
+    sqlite_path: Path | None = typer.Option(None, "--db"),
+) -> None:
+    """Delete a cron job and its run history."""
+    from im_gateway.gateway.cron import CronJobStore
+
+    ok = CronJobStore(_sqlite_repo(_settings(sqlite_path))).delete(job_id)
+    _print_json({"deleted": ok, "job_id": job_id})
+    if not ok:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

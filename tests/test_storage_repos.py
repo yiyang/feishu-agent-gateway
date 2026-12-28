@@ -40,9 +40,11 @@ def test_migration_upgrades_from_v1_to_current(tmp_path) -> None:
     r = SQLiteRepository(db)
     with r.connection() as c:
         v = c.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()["value"]
-        assert int(v) == 3
+        from im_gateway.storage.migrations import SCHEMA_VERSION
+        assert int(v) == SCHEMA_VERSION == 4
         tables = {row["name"] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"event_queue", "dead_letters", "memories", "audit_entries", "rbac_roles"} <= tables
+    assert {"event_queue", "dead_letters", "memories", "audit_entries", "rbac_roles",
+            "approval_requests", "cron_jobs", "cron_job_runs"} <= tables
     r.close()
 
 

@@ -135,6 +135,17 @@ class Settings(BaseSettings):
     tts_model: str = "tts-1"
     tts_voice: str = "alloy"
 
+    # ---- Streaming cards, human approval & cron --------------------------------
+    enable_streaming_cards: bool = False
+    streaming_card_interval_seconds: float = 1.2
+    enable_approval_guard: bool = True
+    approval_ttl_seconds: int = Field(default=600, ge=30, le=86400)
+    approval_approver_ids: list[str] = Field(default_factory=list)
+    approval_extra_patterns: list[str] = Field(default_factory=list)
+    enable_cron_jobs: bool = True
+    cron_tick_seconds: float = Field(default=5.0, ge=0.5, le=60.0)
+    abac_policy_file: Path | None = None
+
     @field_validator("feishu_app_id")
     @classmethod
     def _check_app_id(cls, value: str) -> str:

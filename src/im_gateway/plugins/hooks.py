@@ -126,7 +126,11 @@ class HookBus:
         return current
 
     async def _invoke(self, fn: HookFn, payload: dict[str, Any]) -> Any:
-        res = fn(payload)
+        # Offload plain sync hooks to a worker thread so ``asyncio.wait_for``
+        # timeout genuinely bounds blocking synchronous code too.
+        if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
+            return await fn(payload)
+        res = await asyncio.to_thread(fn, payload)
         if inspect.isawaitable(res):
             return await res
         return res

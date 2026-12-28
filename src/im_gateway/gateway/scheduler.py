@@ -42,6 +42,8 @@ class BackgroundScheduler:
         tick_seconds: float = 5.0,
         retention_days_messages: int = 90,
         retention_days_traces: int = 7,
+        cron_runner: object | None = None,
+        approval_service: object | None = None,
     ) -> None:
         self.reminder_repo = reminder_repo
         self.adapters = adapter_registry
@@ -52,6 +54,8 @@ class BackgroundScheduler:
         self.trace_repo = trace_repo
         self.compliance_repo = compliance_repo
         self.hook_bus = hook_bus
+        self.cron_runner = cron_runner
+        self.approval_service = approval_service
         self.tick_seconds = tick_seconds
         self.retention_days_messages = retention_days_messages
         self.retention_days_traces = retention_days_traces
@@ -73,7 +77,7 @@ class BackgroundScheduler:
 
     async def tick_once(self) -> dict[str, int]:
         """Run one reminder + maintenance pass synchronously (useful for tests/admin)."""
-        stats = {"reminders_fired": 0, "reminders_failed": 0}
+        stats = {"reminders_fired": 0, "reminders_failed": 0, "cron_executed": 0, "approvals_expired": 0}
         due = await asyncio.to_thread(self.reminder_repo.due)
         for item in due:
             ok = await self._deliver_reminder(item)
@@ -87,6 +91,18 @@ class BackgroundScheduler:
         if now_ts - self._last_maintenance >= 60.0:
             self._last_maintenance = now_ts
             await self._run_retention()
+        if self.cron_runner is not None:
+            try:
+                cr = await self.cron_runner.tick()  # type: ignore[attr-defined]
+                stats["cron_executed"] = int(cr.get("executed", 0))
+            except Exception as exc:
+                logger.warning("cron_tick_failed", extra={"error": str(exc)})
+        if self.approval_service is not None:
+            try:
+                expired = self.approval_service.expire_due()  # type: ignore[attr-defined]
+                stats["approvals_expired"] = len(expired)
+            except Exception as exc:
+                logger.warning("approval_expire_failed", extra={"error": str(exc)})
         if self.hook_bus is not None:
             await self.hook_bus.run("on_schedule", {"ts": now_ts})
         return stats

@@ -6,6 +6,7 @@ import importlib.util
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 from im_gateway.observability.logging import get_logger
 from im_gateway.plugins.permissions import PluginManifest
@@ -22,7 +23,7 @@ class PluginLoadError(RuntimeError):
 class PluginLoader:
     """Loads plugins from ``<root>/<name>/plugin.yaml`` + ``<name>/<entry>``."""
 
-    def __init__(self, root: Path, sandbox: PluginSandbox | None = None) -> None:
+    def __init__(self, root: Path, sandbox: PluginSandbox | None = None, hook_bus: Any = None) -> None:
         self.root = Path(root)
         self._lock = threading.RLock()
         self._sandbox = sandbox or PluginSandbox()
@@ -31,6 +32,8 @@ class PluginLoader:
         self._contexts: dict[str, PluginContext] = {}
         self._disabled: set[str] = set()
         self._force_enabled: set[str] = set()
+        self._hook_bus = hook_bus
+        self._bound_hooks: dict[str, list[str]] = {}
 
     def _load_one(self, folder: Path) -> None:
         manifest_path = folder / "plugin.yaml"
@@ -76,11 +79,68 @@ class PluginLoader:
             self._plugins[manifest.name] = plugin
             self._manifests[manifest.name] = manifest
             self._contexts[manifest.name] = ctx
+        self._bind_plugin_hooks(manifest.name, module, plugin, manifest)
         logger.info("plugin_loaded", extra={"plugin": manifest.name, "version": manifest.version})
+
+    def set_hook_bus(self, bus: Any) -> None:
+        """Attach/replace a HookBus and bind hooks for already-loaded plugins."""
+        old = self._hook_bus
+        if old is not None and old is not bus:
+            for name in list(self._bound_hooks):
+                old.unregister_plugin(name)
+        self._bound_hooks.clear()
+        self._hook_bus = bus
+        if bus is not None:
+            for name, plugin in list(self._plugins.items()):
+                module = sys.modules.get(f"imgw_plugin_{name}")
+                m = self._manifests.get(name)
+                if m is not None and module is not None:
+                    self._bind_plugin_hooks(name, module, plugin, m)
+
+    def _bind_plugin_hooks(self, name: str, module: Any, plugin: PluginBase, manifest: PluginManifest) -> None:
+        if self._hook_bus is None:
+            return
+        from im_gateway.plugins.hooks import VALID_HOOKS
+
+        if self._bound_hooks.get(name):
+            self._hook_bus.unregister_plugin(name)
+            self._bound_hooks.pop(name, None)
+        if name in self._disabled:
+            return
+        module_map = getattr(module, "HOOK_HANDLERS", None)
+        priorities = getattr(module, "HOOK_PRIORITIES", {}) or {}
+        bound: list[str] = []
+        for h in manifest.hooks:
+            if h not in VALID_HOOKS:
+                logger.warning("plugin_unknown_hook_skipped", extra={"plugin": name, "hook": h})
+                continue
+            fn = None
+            if isinstance(module_map, dict) and callable(module_map.get(h)):
+                fn = module_map[h]
+            elif callable(getattr(plugin, h, None)):
+                fn = getattr(plugin, h)
+            elif callable(getattr(module, h, None)):
+                fn = getattr(module, h)
+            if fn is None:
+                logger.warning("plugin_hook_handler_missing", extra={"plugin": name, "hook": h})
+                continue
+            prio = int(priorities.get(h, getattr(fn, "hook_priority", 100)))
+            self._hook_bus.register(name, h, fn, priority=prio)
+            bound.append(h)
+        if bound:
+            self._bound_hooks[name] = bound
+            logger.info("plugin_hooks_bound", extra={"plugin": name, "hooks": bound})
+
+    def _unbind_plugin_hooks(self, name: str) -> None:
+        self._bound_hooks.pop(name, None)
+        if self._hook_bus is not None:
+            self._hook_bus.unregister_plugin(name)
 
     def reload_all(self) -> None:
         """Hot-reload all plugins (unload old instances first)."""
         with self._lock:
+            for name in list(set(self._plugins) | set(self._bound_hooks)):
+                self._unbind_plugin_hooks(name)
             for plugin in self._plugins.values():
                 try:
                     plugin.on_unload()
@@ -128,6 +188,11 @@ class PluginLoader:
             if enabled:
                 self._disabled.discard(name)
                 self._force_enabled.add(name)
+                if name in self._plugins and name not in self._bound_hooks:
+                    m = self._manifests.get(name)
+                    mod = sys.modules.get(f"imgw_plugin_{name}")
+                    if m is not None and mod is not None:
+                        self._bind_plugin_hooks(name, mod, self._plugins[name], m)
                 if name not in self._plugins:
                     try:
                         self._load_one(self.root / name)
@@ -137,12 +202,14 @@ class PluginLoader:
             else:
                 self._disabled.add(name)
                 self._force_enabled.discard(name)
+                self._unbind_plugin_hooks(name)
             return True
 
     def reload_plugin(self, name: str) -> bool:
         folder = self.root / name
         if not folder.exists():
             return False
+        self._unbind_plugin_hooks(name)
         with self._lock:
             old = self._plugins.pop(name, None)
             self._contexts.pop(name, None)
@@ -169,5 +236,7 @@ class PluginLoader:
                     "loaded": name in self._plugins,
                     "permissions": [str(p) for p in m.permissions] if m else [],
                     "triggers": list(m.triggers) if m else [],
+                    "hooks": list(m.hooks) if m else [],
+                    "hooks_active": len(self._bound_hooks.get(name, [])),
                 })
             return out

@@ -91,3 +91,8 @@ im-gateway compliance erase ou_xxx --confirm --reason "用户注销账号申请"
 - **管理后台**：未配置 `IMGW_ADMIN_TOKEN` 时拒绝 bootstrap 登录；HMAC 令牌密钥派生自 `master_key`（重启不失效）；10 次/60s 失败触发 IP 60s 锁定（429）；所有写操作要求具体 RBAC 权限点并写入审计链。
 - **安全 SQL 构造器**（`storage/query.py`）：表名与列名严格白名单正则 + schema 列集合校验，过滤值一律使用绑定参数（杜绝 SQL 注入）。
 - **插件安全**：声明式 `permissions` 校验、进程内受限 `builtins`、Hook 超时与连续错误熔断、安装包 zip-slip/大小/文件数限制与版本回滚。生产建议保持 `IMGW_PLUGIN_SANDBOX_MODE` 默认 `inprocess`（已加固）或评估 `subprocess` 隔离。
+
+## 5. 高危操作人机审批与数据级 ABAC
+
+- **人机审批**：高危命令默认拦截进入人工审批，批准凭据为绑定 `(request_id, event_id, chat_id)` 的 HMAC-SHA256 令牌，配合 `status='pending'` CAS 状态迁移与 `consumed` 单次原子消费，杜绝伪造批准、并发重批和重放执行。审批全过程写入哈希链审计（`approval.created/approved/rejected/expired`）。
+- **ABAC 数据权限**：在 RBAC 之上提供资源行级访问控制（属主比对、部门属性、来源 CIDR、跨夜时间窗口），拦截返回 HTTP 403 并写 `abac.denied` 审计。`bootstrap` 令牌保留豁免作为紧急恢复通道。详见 [高级自动化](advanced-automation.md)。

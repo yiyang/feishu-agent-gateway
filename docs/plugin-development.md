@@ -79,10 +79,17 @@ class HelloPlugin(PluginBase):
 - `on_startup` / `on_shutdown`：服务启停
 - `on_schedule`：定时调度触发
 
-Hook 函数签名：`def hook(payload: dict) -> dict | None`（支持同步或 `async def`）。
+Hook 函数签名：`def hook(payload: dict) -> dict | None`（支持同步或 `async def`），返回值会 `update` 合并进当前 payload 传给后续 Hook。
+
+**自动绑定规则**（`PluginLoader` 自动完成，无需手动调用 `HookBus.register`）：
+
+- `manifest.hooks` 中声明且在 `VALID_HOOKS` 内的名称才会绑定；未声明的函数不会自动挂载。
+- 处理函数查找优先级：模块级 `HOOK_HANDLERS` 字典 → 插件实例同名方法（`def transform_event(self, payload)`）→ 模块级同名函数。
+- 优先级：模块级 `HOOK_PRIORITIES = {"hook_name": 20}` 或函数属性 `hook_priority`，默认 100（数值小先执行）。
+- 禁用插件、`reload_plugin` / `reload_all` 或 `set_hook_bus` 切换总线时自动解绑，重载后不会重复注册。
 
 `HookBus` 特性：
-- 单个插件默认超时 `5.0s`；
+- 单个插件默认超时 `5.0s`；同步函数通过 `asyncio.to_thread` 在独立线程执行，因此阻塞型同步 Hook 超时同样能按时返回、不阻塞事件循环；
 - 连续出错达到 `max_consecutive_errors`（默认 5 次）会自动熔断停用该 Hook，可通过 `reenable(plugin, hook)` 恢复；
 - `stop_on_cancel=True` 时遇到取消标记立即停止后续 Hook。
 

@@ -139,3 +139,20 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 ```
 
 在浏览器中打开 `http://127.0.0.1:8000/admin`，输入令牌即可进入交互式控制台（令牌仅保存在当前标签页的 `sessionStorage`，导出的文件通过带认证的 Blob URL 下载）。
+
+## 新增平台运维接口（审批 / Cron / ABAC）
+
+以下接口均受 RBAC 权限点保护（非 bootstrap 调用方需显式授权；`superadmin` 与 bootstrap 默认具备）：
+
+| 方法 & 路径 | RBAC 权限 | 说明 |
+| --- | --- | --- |
+| `GET /admin/api/v1/approvals` | `approvals:read` | 审批单列表（`status` / `limit` 过滤） |
+| `POST /admin/api/v1/approvals/{id}/decide` | `approvals:write` | `{"action":"approve|reject","reason":"..."}`，批准后通过 worker pool 重入执行队列 |
+| `GET /admin/api/v1/cron/jobs` / `POST /admin/api/v1/cron/jobs` | `cron:read` / `cron:write` | 定时任务列表 / 创建（创建时校验 cron 表达式、时区与策略） |
+| `PATCH /admin/api/v1/cron/jobs/{id}` / `DELETE /admin/api/v1/cron/jobs/{id}` | `cron:write` | 更新（启停、改表达式/prompt 等）/ 删除任务及其历史 |
+| `GET /admin/api/v1/cron/jobs/{id}/runs` | `cron:read` | 最近执行历史 |
+| `POST /admin/api/v1/cron/jobs/{id}/run` | `cron:write` | 立即同步执行一次并记录 `cron_job_runs` |
+| `GET` / `PUT /admin/api/v1/abac/rules` | `abac:read` / `abac:write` | 读取/热更新 ABAC 策略（非法规则自动回滚） |
+| `POST /admin/api/v1/abac/test` | `abac:read` | 模拟一次 ABAC 判定并返回命中规则解释 |
+
+此外 `GET /sessions`、`GET /sessions/{channel}/{chat_id}`、`GET /messages`、`POST /compliance/export` 在传入非 bootstrap 调用方时会自动应用当前 ABAC 引擎进行行级过滤或 403 拒绝。详见 [高级自动化](advanced-automation.md)。

@@ -12,6 +12,9 @@
 - **插件与扩展**：8 个内置插件、受限 `builtins` 进程内沙箱与子进程沙箱、9 种生命周期 Hook 总线（含超时和错误熔断）、版本化安装/回滚。
 - **可观测性**：Prometheus 指标导出、W3C `traceparent` + OTLP/HTTP trace 导出与瀑布图、分级健康探针（live/ready）、内置告警引擎与运维报告。
 - **工程化验证工具链**：多渠道与 profile 契约测试套件、支持 RPS 限速的异步压测器、确定性混沌注入与真实队列恢复场景、微基准套件。
+- **流式输出与飞书渐进卡片**：`provider.stream` 增量 UTF-8 解码与 JSONL delta/快照差分，进程组超时回收；`complete_streaming` 未产出首字符前才降级防重复拼接；飞书卡片节流原地更新并自动回退纯文本分段。
+- **人机审批闭环（HITL）**：高危命令正则拦截 → 飞书审批卡片按钮 / `/approve` 斜杠 / Admin API 三路决策（CAS 防并发重批 + 审批人白名单）→ HMAC 签名绑定会话的单次消费令牌重入队列，恰好执行一次。
+- **Cron 持久化调度与数据级 ABAC**：支持时区/DST、5/6 字段、英文别名与 Vixie 日/周并集语义的 cron 解析；misfire/overlap 策略、运行历史与连续失败自动停用；ABAC 递归条件树、`value_from` 属主比对、CIDR 与跨夜时段窗口接入会话/消息/合规接口。
 
 ## 架构图
 
@@ -103,6 +106,8 @@ kubectl apply -k deploy/k8s/
 | `im-gateway rules validate` / `policy validate` / `policy test` | 路由规则与访问策略离线校验 |
 | `im-gateway compliance export/erase/retention-run` | 主体数据导出、擦除（需 `--confirm`）与保留清理 |
 | `im-gateway threat scan "text"` | 提示注入与出站密钥扫描 |
+| `im-gateway approvals list/approve/reject` | 本地审批单查询与决策（批准可选自动重入队） |
+| `im-gateway cron add/list/update/remove` | 本地定时任务增删查与启停/表达式修改 |
 | `im-gateway contract-test` / `chaos-test` / `benchmark` / `loadtest` | 契约测试、队列混沌恢复测试、微基准与 HTTP 压测 |
 
 ## HTTP 路由概览
@@ -141,3 +146,4 @@ make bench
 - [从旧 iFlow 项目迁移](docs/migration-from-iflow.md)
 - [安全与数据合规](docs/security-compliance.md)
 - [可观测性指南](docs/observability.md)
+- [高级自动化：流式卡片、人机审批、Cron 与 ABAC](docs/advanced-automation.md)

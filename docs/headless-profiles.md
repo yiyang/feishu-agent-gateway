@@ -100,3 +100,7 @@ im-gateway contract-test --no-live
 # 命令行直接测试某个后端（含降级链）
 im-gateway test-agent "用一句话介绍你自己" --profile my-local-agent --fallback custom-stdio
 ```
+
+## 流式输出补充（provider.stream）
+
+支持 `text`（增量 UTF-8 解码）与 `jsonl`（`reply_key` 增量行或 `reply_event` + `reply_event_key` 匹配行；自动识别累计快照并差分）两种流式解析；`json` profile 则读取完整 JSON 后一次性回调。所有流式子进程以独立会话启动，超时或取消时清理整个进程组（含孙进程），防止管道悬挂。配合 `IMGW_ENABLE_STREAMING_CARDS=true` 可在飞书实现节流卡片更新，详见 [高级自动化](advanced-automation.md)。

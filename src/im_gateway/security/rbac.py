@@ -55,6 +55,12 @@ PERMISSIONS_CATALOG: dict[str, str] = {
     "compliance:write": "导出/擦除数据主体与配置保留策略",
     "threat:read": "查看威胁检测记录与策略",
     "threat:write": "更新安全策略规则",
+    "approvals:read": "查看人机审批单据",
+    "approvals:write": "审批或拒绝高危操作申请",
+    "cron:read": "查看定时任务与执行历史",
+    "cron:write": "创建/修改/启停/立即触发定时任务",
+    "abac:read": "查看数据级 ABAC 策略",
+    "abac:write": "修改数据级 ABAC 策略",
 }
 
 BUILTIN_ROLES: dict[str, dict] = {
@@ -89,6 +95,7 @@ BUILTIN_ROLES: dict[str, dict] = {
             "config:read", "config:write", "audit:read", "audit:write",
             "rbac:read", "rbac:write", "compliance:read", "compliance:write",
             "threat:read", "threat:write",
+            "approvals:read", "approvals:write", "cron:read", "cron:write", "abac:read",
         ],
     },
     "superadmin": {

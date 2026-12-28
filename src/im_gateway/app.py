@@ -74,6 +74,10 @@ from im_gateway.plugins.subprocess_host import SandboxedPluginLoader
 from im_gateway.security.compliance import ComplianceService
 from im_gateway.security.policy import PolicyEngine
 from im_gateway.security.rbac import RBACEngine
+from im_gateway.security.abac import ABACEngine
+from im_gateway.security.approval import ApprovalService
+from im_gateway.gateway.cron import CronJobStore, CronRunner
+from im_gateway.im.feishu.streaming_card import StreamingCardSession
 from im_gateway.security.threat import ThreatDetector
 from im_gateway.storage.postgres import PGQueueRepository, PostgresRepository
 from im_gateway.storage.repositories import (
@@ -118,6 +122,10 @@ class GatewayContainer:
     auth_manager: AdminAuthManager
     agent_handler: Any
     keyring: Any = None
+    approval_service: Any = None
+    cron_runner: Any = None
+    cron_store: Any = None
+    abac_engine: Any = None
 
 
 def _build_adapters(cfg: Settings) -> AdapterRegistry:
@@ -229,11 +237,24 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             except Exception as exc:
                 logger.warning("subprocess_plugins_load_failed", extra={"error": str(exc)})
         else:
-            plugins_inprocess = PluginLoader(plugin_root)
+            plugins_inprocess = PluginLoader(plugin_root, hook_bus=hook_bus)
             try:
                 plugins_inprocess.reload_all()
             except Exception as exc:
                 logger.warning("plugins_load_failed", extra={"error": str(exc)})
+
+    if plugins_inprocess is not None:
+        plugins_inprocess.set_hook_bus(hook_bus)
+
+    async def _prompt_hook_bridge(prompt_text: str, ev: EventEnvelope) -> str:
+        res = await hook_bus.run(
+            "pre_agent_prompt",
+            {"text": prompt_text, "profile": orchestrator.default_profile, "event_id": ev.event_id, "chat_id": ev.chat_id},
+        )
+        out = res.get("text")
+        return out if isinstance(out, str) and out.strip() else prompt_text
+
+    runtime.prompt_hook = _prompt_hook_bridge
 
     pkg_manager = PluginPackageManager(plugin_root.parent / "plugin_packages") if typed_sqlite else None
 
@@ -294,15 +315,118 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     if cfg.alert_webhook_url:
         alert_manager.register_http_notifier(cfg.alert_webhook_url, kind=cfg.alert_webhook_kind)
 
+    # ---- Approval, ABAC & Cron platform services ------------------------
+    approval_service: ApprovalService | None = None
+    cron_store: CronJobStore | None = None
+    cron_runner: CronRunner | None = None
+    if typed_sqlite:
+        approval_service = ApprovalService(
+            repo, hmac_key=cfg.master_key.get_secret_value() or "dev-approval-key",
+            audit_chain=audit_chain, default_ttl_seconds=cfg.approval_ttl_seconds,
+            approver_ids=cfg.approval_approver_ids, extra_patterns=cfg.approval_extra_patterns,
+        )
+        cron_store = CronJobStore(repo)
+    abac_engine = ABACEngine()
+    if cfg.abac_policy_file and Path(cfg.abac_policy_file).exists():
+        try:
+            abac_engine = ABACEngine.load_file(cfg.abac_policy_file)
+        except Exception as exc:
+            logger.warning("abac_policy_load_failed", extra={"error": str(exc)})
+
     # ---- Workers & core message handler --------------------------------
+    async def _cron_execute(job: dict[str, Any]) -> tuple[bool, str, str]:
+        ch_val = job["channel"]
+        try:
+            ch = ChannelType(ch_val)
+        except ValueError:
+            return False, "", f"unknown cron channel {ch_val}"
+        ev = EventEnvelope(
+            event_id=f"cron-{job['job_id']}-{uuid.uuid4().hex[:8]}",
+            channel=ch, event_type="cron.trigger",
+            chat_id=job["chat_id"], sender_id=job["sender_id"],
+            text=job["prompt_text"],
+            metadata={"target_profile": job["profile"]} if job.get("profile") else {},
+        )
+        try:
+            turn = await runtime.handle(ev)
+            reply_text = turn.reply
+            # Deliver to configured channel/chat_id (target_id chat_id resolves via oc_ prefix)
+            adapter = adapters.get(ch)
+            delivered = False
+            if adapter is not None:
+                delivered = bool(await adapter.send(OutboundMessage(
+                    message_id=f"cron-out-{uuid.uuid4().hex[:12]}",
+                    channel=ch, chat_id=job["chat_id"], target_id=job["chat_id"],
+                    content=reply_text, format="markdown",
+                )))
+            return True, reply_text, "" if delivered or adapter is not None else "adapter not registered"
+        except Exception as exc:  # noqa: BLE001
+            return False, "", f"{type(exc).__name__}: {exc}"
+
+    if cron_store is not None and cfg.enable_cron_jobs:
+        cron_runner = CronRunner(cron_store, _cron_execute)
+
+    async def _enqueue_approved(req: dict[str, Any]) -> bool:
+        if approval_service is None:
+            return False
+        env = approval_service.make_replay_envelope(req)
+        if env is None:
+            return False
+        return await asyncio.to_thread(
+            queue_repo.enqueue, env,
+            handler="agent", max_attempts=max(1, cfg.event_max_retries), record_dedup=False,
+        )
+
     async def agent_handler(event: EventEnvelope) -> None:
         tid = event.trace_id or uuid.uuid4().hex
         set_trace_id(tid)
+        feishu_adapter = adapters.get(ChannelType.FEISHU)
+
+        # 0. Human approval callbacks (card button or /approve /reject slash)
+        if approval_service is not None and approval_service.is_card_approval_event(event):
+            kind, msg, req = approval_service.handle_event(event)
+            if kind == "approved" and req is not None:
+                ok = await _enqueue_approved(req)
+                msg = f"{msg}\n执行队列投递：{'成功' if ok else '失败（请检查队列状态）'}"
+                # Update original approval card in place when it came from card action
+                if event.event_type == "card.action.trigger" and event.message_id and isinstance(feishu_adapter, FeishuClient):
+                    try:
+                        await feishu_adapter.update_card(event.message_id, approval_service.build_card(req))
+                    except Exception:
+                        pass
+            elif req is not None and event.event_type == "card.action.trigger" and event.message_id and isinstance(feishu_adapter, FeishuClient):
+                try:
+                    await feishu_adapter.update_card(event.message_id, approval_service.build_card(req))
+                except Exception:
+                    pass
+            await _deliver_reply(adapters, repo, event, msg)
+            return
+
+        # 1. Pre-ingress plugin hooks & event transformation
+        tx_payload = await hook_bus.run(
+            "transform_event",
+            {"text": event.text, "event_id": event.event_id, "chat_id": event.chat_id},
+            stop_on_cancel=True,
+        )
+        if tx_payload.get("cancel"):
+            return
+        if isinstance(tx_payload.get("text"), str):
+            event.text = tx_payload["text"]
+
         hook_payload = await hook_bus.run("pre_ingress", {"event_id": event.event_id, "text": event.text}, stop_on_cancel=True)
         if hook_payload.get("cancel"):
             return
 
-        # Policy & threat checks
+        # 2. Approved execution token verification (single-use HMAC bound to chat)
+        already_approved = False
+        if approval_service is not None and event.metadata.get("approval_id"):
+            ok_token, msg_token, _rid = approval_service.verify_execution_envelope(event)
+            if not ok_token:
+                await _deliver_reply(adapters, repo, event, f"审批校验未通过：{msg_token}")
+                return
+            already_approved = True
+
+        # 3. Policy & threat checks
         pd = policy_engine.evaluate(event)
         if not pd.allowed:
             await _deliver_reply(adapters, repo, event, f"已被访问策略拦截：{pd.reason}")
@@ -317,10 +441,31 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         if ta.action == "sanitize":
             event.text = ta.sanitized_text
 
-        # Voice message transcription if audio and voice pipeline configured
+        # 4. High-risk operation human approval interception
+        if approval_service is not None and cfg.enable_approval_guard and not already_approved:
+            risky, risk_label = approval_service.assess(event.text)
+            if risky:
+                req = approval_service.create_request(event, kind="high_risk_command", risk_reason=risk_label)
+                card = approval_service.build_card(req)
+                sent_card_id = ""
+                if isinstance(feishu_adapter, FeishuClient):
+                    try:
+                        sent_card_id = await feishu_adapter.send_card(event.chat_id, card)
+                    except Exception as exc:
+                        logger.warning("approval_card_send_failed", extra={"error": str(exc)})
+                if sent_card_id:
+                    approval_service.store.set_card_message_id(req["request_id"], sent_card_id)
+                notice = (
+                    f"⚠️ 检测到高危操作（{risk_label}），已提交人工审批。\n"
+                    f"- 单据号：`{req['request_id']}`\n"
+                    f"- 快捷审批：回复 `/approve {req['request_id'][:8]}` 批准，或 `/reject {req['request_id'][:8]} 原因` 拒绝。"
+                )
+                await _deliver_reply(adapters, repo, event, notice)
+                return
+
+        # 5. Voice message transcription if audio and voice pipeline configured
         if event.message_type is MessageType.AUDIO and voice_pipeline is not None and adapters.get(event.channel) is not None:
             file_key = event.raw_content.get("file_key") or ""
-            feishu_adapter = adapters.get(ChannelType.FEISHU)
             if file_key and isinstance(feishu_adapter, FeishuClient):
                 try:
                     audio_bytes = await asyncio.to_thread(
@@ -333,29 +478,96 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 except Exception as exc:
                     logger.warning("voice_transcribe_failed", extra={"error": str(exc)})
 
-        # Plugin interception first (sandboxed, non-blocking for loop)
-        reply: str | None = None
-        try:
-            if plugins_sandbox is not None:
-                reply = await asyncio.to_thread(plugins_sandbox.dispatch, event)
-            elif plugins_inprocess is not None:
-                reply = await asyncio.to_thread(plugins_inprocess.dispatch, event)
-        except Exception as exc:
-            logger.warning("plugin_dispatch_failed", extra={"error": str(exc)})
+        # 6. Slash command hook interception
+        command_reply: str | None = None
+        if event.text.strip().startswith("/"):
+            parts = event.text.strip().split()
+            cmd_res = await hook_bus.run(
+                "on_command",
+                {"command": parts[0], "args": parts[1:], "text": event.text, "event_id": event.event_id},
+                stop_on_cancel=True,
+            )
+            if isinstance(cmd_res.get("reply"), str):
+                command_reply = cmd_res["reply"]
+            elif cmd_res.get("cancel"):
+                return
+
+        # 7. Plugin message dispatch (sandboxed)
+        reply: str | None = command_reply
+        if reply is None:
+            try:
+                if plugins_sandbox is not None:
+                    reply = await asyncio.to_thread(plugins_sandbox.dispatch, event)
+                elif plugins_inprocess is not None:
+                    reply = await asyncio.to_thread(plugins_inprocess.dispatch, event)
+            except Exception as exc:
+                logger.warning("plugin_dispatch_failed", extra={"error": str(exc)})
 
         if reply is None:
+            # Streaming card path for Feishu when enabled
+            preferred = event.metadata.get("target_profile") or orchestrator.default_profile
+            prof_obj = profiles.get(preferred) if preferred in profiles.names() else profiles.get(orchestrator.default_profile)
+            use_stream = (
+                cfg.enable_streaming_cards
+                and event.channel is ChannelType.FEISHU
+                and isinstance(feishu_adapter, FeishuClient)
+                and event.message_type is not MessageType.INTERACTIVE
+            )
+            if use_stream:
+                card_sess = StreamingCardSession(
+                    feishu_adapter, event.chat_id,
+                    target_id=event.chat_id,
+                    title=f"{prof_obj.name} · 生成中",
+                    min_interval_seconds=cfg.streaming_card_interval_seconds,
+                )
+                started_card = await card_sess.start()
+                with tracer.span("agent.turn.stream", kind="internal", trace_id=tid, attributes={"channel": event.channel.value, "profile": prof_obj.name}):
+                    try:
+                        turn = await runtime.handle(event, stream_delta_cb=card_sess.on_delta if started_card else None)
+                        scan = threat.scan_outbound(turn.reply, mask_pii=cfg.enable_pii_outbound_mask)
+                        final_text = scan.sanitized_text
+                        footer = f"profile={turn.provider} · {turn.elapsed_seconds:.1f}s" + (" · 已降级" if turn.fell_back else "")
+                        await card_sess.finish(final_text, footer=footer)
+                        await hook_bus.run("post_agent_reply", {"reply": final_text, "event_id": event.event_id})
+                        if scan.redacted_outbound_count:
+                            metrics.counter("security.outbound_secrets_redacted").inc(event.channel.value)
+                        try:
+                            msg_rec = OutboundMessage(
+                                message_id=event.message_id or event.event_id or uuid.uuid4().hex,
+                                channel=event.channel, chat_id=event.chat_id,
+                                target_id=card_sess.message_id or event.chat_id,
+                                content=final_text, format="markdown",
+                                status=DeliveryStatus.SENT,
+                            )
+                            repo.save_outbound(msg_rec)
+                            repo.update_delivery_status(msg_rec.message_id, DeliveryStatus.SENT, None)
+                        except Exception as exc:
+                            logger.warning("stream_outbound_persist_failed", extra={"error": str(exc)})
+                        return
+                    except Exception as exc:  # noqa: BLE001 - partial stream already delivered; fail card gracefully
+                        logger.warning("stream_turn_failed", extra={"error": str(exc)})
+                        await card_sess.fail(str(exc), partial_text=card_sess.updater.text)
+                        return
+
             with tracer.span("agent.turn", kind="internal", trace_id=tid, attributes={"channel": event.channel.value, "profile": orchestrator.default_profile}):
                 turn = await runtime.handle(event)
             reply = turn.reply
-            post_payload = await hook_bus.run("post_agent_reply", {"reply": reply, "event_id": event.event_id})
+            post_payload = await hook_bus.run("post_agent_reply", {"reply": reply, "user_text": event.text, "event_id": event.event_id})
             if isinstance(post_payload.get("reply"), str):
                 reply = post_payload["reply"]
 
-        # Outbound secret / PII leak protection
+        # 8. Outbound secret / PII leak protection + on_reply_ready hook
         scan = threat.scan_outbound(reply, mask_pii=cfg.enable_pii_outbound_mask)
         final_reply = scan.sanitized_text
         if scan.redacted_outbound_count:
             metrics.counter("security.outbound_secrets_redacted").inc(event.channel.value)
+
+        ready = await hook_bus.run("on_reply_ready", {"text": final_reply, "deliver": True, "chat_id": event.chat_id})
+        if ready.get("deliver") is False:
+            logger.info("reply_suppressed_by_hook", extra={"event_id": event.event_id})
+            return
+        if isinstance(ready.get("text"), str):
+            final_reply = ready["text"]
 
         await _deliver_reply(adapters, repo, event, final_reply)
 
@@ -377,7 +589,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             reminder_repo=reminder_repo, adapter_registry=adapters,
             queue_repo=queue_repo, archive_repo=archive_repo, usage_repo=usage_repo,
             trace_repo=trace_repo, compliance_repo=ComplianceRepository(repo), hook_bus=hook_bus,
-            tick_seconds=5.0, retention_days_messages=90, retention_days_traces=7,
+            tick_seconds=min(5.0, max(1.0, cfg.cron_tick_seconds)), retention_days_messages=90, retention_days_traces=7,
+            cron_runner=cron_runner, approval_service=approval_service,
         )
 
     # ---- Admin context & service ---------------------------------------
@@ -397,6 +610,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         rbac_engine=rbac_engine, compliance_service=compliance_service,
         policy_engine=policy_engine, threat_detector=threat, redactor=redactor,
         runtime_state_path=data_dir / "admin_runtime_state.json",
+        abac_engine=abac_engine, approval_service=approval_service,
+        cron_store=cron_store, cron_runner=cron_runner,
     )
     admin_service = AdminService(admin_ctx)
     auth_manager = AdminAuthManager(cfg)
@@ -441,7 +656,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         hook_bus=hook_bus, scheduler=scheduler, health=health, tracer=tracer,
         alert_manager=alert_manager, admin_service=admin_service,
         auth_manager=auth_manager, agent_handler=agent_handler, keyring=keyring,
+        approval_service=approval_service, cron_runner=cron_runner, cron_store=cron_store,
+        abac_engine=abac_engine,
     )
+    application.state.cron_runner = cron_runner
+    application.state.cron_store = cron_store
+    application.state.approval_service = approval_service
+    application.state.abac_engine = abac_engine
     # Backward-compatible state handles used by tests / operators
     application.state.orchestrator = orchestrator
     application.state.workers = workers
