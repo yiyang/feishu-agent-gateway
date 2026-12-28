@@ -5,10 +5,11 @@
 # 日志文件
 *.log
 
-# 数据库文件
+# 数据库 / 数据目录
 *.db
 *.sqlite
 *.sqlite3
+data/
 
 # Python 缓存
 __pycache__/
@@ -17,9 +18,14 @@ __pycache__/
 *.so
 
 # 虚拟环境
+.venv/
 venv/
 env/
 ENV/
+
+# 类型检查 / lint 缓存
+.mypy_cache/
+.ruff_cache/
 
 # IDE
 .vscode/
@@ -37,15 +43,12 @@ ENV/
 .coverage
 htmlcov/
 
-# 临时文件
+# 临时文件 / 构建产物
 temp/
 *.tmp
-
-# 扩展目录（保留 README 和 __init__.py）
-extensions/*
-!extensions/__init__.py
-!extensions/README.md
-!extensions/example_extension.py
+dist/
+build/
+*.egg-info/
 
 # 操作系统
 .DS_Store

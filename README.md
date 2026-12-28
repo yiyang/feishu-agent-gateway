@@ -1,3 +1,60 @@
+# IM Agent Gateway（原「飞书代理服务 · 杨维斯」）
+
+> ⚠️ **架构重写进行中（Phase 0 / Phase 1 已落地）**：iFlow CLI 已下线，新架构把 AI 引擎抽象为**可插拔的 headless agent 协议**，支持 Claude Code / Codex / Gemini CLI / OpenCode / Aider 及任意自定义 CLI，新增后端只需一份 YAML profile，零代码改动。下方「旧版说明」保留供迁移参考。
+
+## 新架构速览
+
+| 层 | 模块 | 职责 |
+|---|---|---|
+| 配置与安全 | `src/im_gateway/config/` | Pydantic v2 强类型配置、启动校验、AES-256-GCM 加密、HMAC 签名、密钥轮换、日志脱敏 |
+| 领域模型 | `src/im_gateway/domain/` | 事件 / 消息 / 会话强类型实体与枚举 |
+| 可插拔 Agent | `src/im_gateway/agent/` | 声明式 headless profile、统一子进程驱动、会话状态机、杨维斯 / 金圣叹人设 |
+| IM 协议 | `src/im_gateway/im/` | 飞书签名校验、事件加解密、API 客户端、事件归一化（预留企微/钉钉/Slack 抽象） |
+| 事件网关 | `src/im_gateway/gateway/` | 幂等去重、优先级队列、规则路由、重试与死信 |
+| 存储 | `src/im_gateway/storage/` | Repository 抽象、SQLite(WAL+连接池+迁移)、审计日志 |
+| 可观测性 | `src/im_gateway/observability/` | JSON 结构化日志、trace context、metrics |
+| 语音媒体 | `src/im_gateway/media/` | ffmpeg 归一化 + 可选 Whisper（缺失时优雅降级） |
+
+### 快速开始
+
+```bash
+pip install -e ".[dev]"
+cp .env.example .env          # 填 FEISHU_APP_ID / FEISHU_APP_SECRET
+im-gateway keygen             # 生成 IMGW_MASTER_KEY（生产必填）
+im-gateway profiles           # 查看可用 headless agent 后端
+im-gateway check              # 校验配置
+im-gateway serve              # 启动网关
+pytest -q                     # 运行测试
+```
+
+### 切换 agent 后端
+
+```bash
+IMGW_AGENT_PROFILE=claude-code   im-gateway serve   # 默认
+IMGW_AGENT_PROFILE=codex         im-gateway serve
+IMGW_AGENT_PROFILE=gemini-cli    im-gateway serve
+IMGW_AGENT_PROFILE=opencode      im-gateway serve
+```
+
+自定义 agent：写一份 `agent_profiles.yaml`，用 `IMGW_AGENT_PROFILES_FILE` 指向它即可：
+
+```yaml
+profiles:
+  - name: my-agent
+    command: ["my-agent", "--output-format", "json"]
+    prompt_mode: stdin
+    output_format: json
+    reply_key: result
+    session_key: session_id
+    session_flag: "--resume {session}"
+```
+
+> **迁移提示**：旧版 `IMGW_AGENT_PROFILE=iflow-legacy` 仅为迁移保留，iFlow 已下线，请选择在役后端。旧版根目录脚本（`app.py` / `llm_client.py` 等）在新架构稳定后将移除。
+
+---
+
+## 旧版说明（v0，基于 iFlow CLI，已废弃）
+
 # 飞书代理服务（杨维斯）
 
 > 🚀 **免费的私有化 AI 助手，零成本替代 OpenClaude，专为飞书打造**

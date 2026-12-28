@@ -1,0 +1,160 @@
+"""Strongly-typed application settings with startup validation.
+
+All settings are sourced from environment variables (optionally loaded from a
+``.env`` file by :func:`im_gateway.config.loader.load_settings`). Validation is
+eager and fails fast at startup rather than at the first webhook.
+"""
+
+from __future__ import annotations
+
+import re
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class SettingsError(ValueError):
+    """Raised when configuration is invalid or incomplete."""
+
+
+class StorageBackend(StrEnum):
+    SQLITE = "sqlite"
+    POSTGRES = "postgres"
+
+
+class LogFormat(StrEnum):
+    JSON = "json"
+    CONSOLE = "console"
+
+
+class Settings(BaseSettings):
+    """Validated runtime configuration.
+
+    Secret fields are wrapped in :class:`~pydantic.SecretStr` so accidental
+    ``repr()`` or logging never leaks their plaintext. Use ``.get_secret_value()``
+    explicitly at the point of use.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="IMGW_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # ---- Application ----------------------------------------------------
+    app_name: str = "im-gateway"
+    environment: Literal["development", "staging", "production"] = "development"
+    debug: bool = False
+    host: str = "0.0.0.0"
+    port: int = Field(default=8000, ge=1, le=65535)
+
+    # ---- Feishu credentials ---------------------------------------------
+    # Backwards-compatible aliases: the legacy deployment used FEISHU_* names.
+    feishu_app_id: str = Field(default="", alias="FEISHU_APP_ID")
+    feishu_app_secret: SecretStr = Field(default=SecretStr(""), alias="FEISHU_APP_SECRET")
+    feishu_verification_token: SecretStr = Field(
+        default=SecretStr(""), alias="FEISHU_VERIFICATION_TOKEN"
+    )
+    feishu_encrypt_key: SecretStr = Field(default=SecretStr(""), alias="FEISHU_ENCRYPT_KEY")
+    feishu_base_url: str = "https://open.feishu.cn/open-apis"
+
+    # ---- Encryption / secrets -------------------------------------------
+    # 32-byte base64url or hex key for AES-256-GCM at rest. Auto-generated
+    # (ephemeral) when unset in development; mandatory in production.
+    master_key: SecretStr = Field(default=SecretStr(""))
+    webhook_tolerance_seconds: int = Field(default=300, ge=0, le=3600)
+
+    # ---- Storage ---------------------------------------------------------
+    storage_backend: StorageBackend = StorageBackend.SQLITE
+    sqlite_path: Path = Path("data/im_gateway.db")
+    sqlite_pool_size: int = Field(default=5, ge=1, le=50)
+    postgres_dsn: SecretStr = Field(default=SecretStr(""))
+
+    # ---- Agent / LLM (pluggable headless backends) -----------------------
+    # iFlow was retired; the gateway now talks to any headless agent declared
+    # by a profile (claude-code / codex / gemini-cli / opencode / custom).
+    agent_provider: str = "claude-code"
+    agent_profiles_file: Path | None = None
+    agent_working_dir: Path | None = None
+    agent_timeout_seconds: int = Field(default=120, ge=5, le=3600)
+    max_history_tokens: int = Field(default=80000, ge=1000)
+    chars_per_token: int = Field(default=3, ge=1)
+
+    # ---- Event gateway ---------------------------------------------------
+    event_dedup_ttl_hours: int = Field(default=24, ge=1)
+    event_queue_size: int = Field(default=1024, ge=16)
+    event_max_retries: int = Field(default=3, ge=0, le=10)
+    cleanup_interval_seconds: int = Field(default=3600, ge=60)
+
+    # ---- Observability ---------------------------------------------------
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    log_format: LogFormat = LogFormat.JSON
+    log_file: Path | None = None
+    log_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+    log_backup_count: int = Field(default=5, ge=0)
+
+    # ---- Security / audit ------------------------------------------------
+    rate_limit_per_minute: int = Field(default=60, ge=1)
+    audit_retention_days: int = Field(default=90, ge=1)
+    allowed_origins: tuple[str, ...] = ()
+
+    @field_validator("feishu_app_id")
+    @classmethod
+    def _check_app_id(cls, value: str) -> str:
+        if value and not re.fullmatch(r"cli_[A-Za-z0-9]+", value):
+            raise ValueError("FEISHU_APP_ID must look like 'cli_...'")
+        return value
+
+    @field_validator("sqlite_path")
+    @classmethod
+    def _check_sqlite_path(cls, value: Path) -> Path:
+        if value == Path(":memory:"):
+            return value
+        if value.parent == Path("") or str(value.parent) == ".":
+            return value
+        return value
+
+    @model_validator(mode="after")
+    def _validate_startup(self) -> Settings:
+        """Fail fast on missing mandatory settings for the chosen environment."""
+        problems: list[str] = []
+
+        # In production both Feishu credentials are mandatory.
+        if self.environment == "production":
+            if not self.feishu_app_id:
+                problems.append("FEISHU_APP_ID is required in production")
+            if not self.feishu_app_secret.get_secret_value():
+                problems.append("FEISHU_APP_SECRET is required in production")
+            if not self.master_key.get_secret_value():
+                problems.append("IMGW_MASTER_KEY is required in production")
+            if self.debug:
+                problems.append("debug must be disabled in production")
+
+        if self.storage_backend is StorageBackend.POSTGRES and not self.postgres_dsn.get_secret_value():
+            problems.append("IMGW_POSTGRES_DSN is required when storage_backend=postgres")
+
+        if self.webhook_tolerance_seconds > 0 and not self.feishu_encrypt_key.get_secret_value():
+            # Signature verification still works with verification token; encrypt key
+            # is only required for encrypted event payloads. No error here.
+            pass
+
+        if problems:
+            raise SettingsError("; ".join(problems))
+        return self
+
+    def secret_fingerprint(self) -> dict[str, str]:
+        """Return non-sensitive fingerprints suitable for startup logs."""
+        def _fp(secret: SecretStr) -> str:
+            raw = secret.get_secret_value()
+            return f"<unset>" if not raw else f"sha256:{__import__('hashlib').sha256(raw.encode()).hexdigest()[:12]}"
+        return {
+            "app_id": self.feishu_app_id or "<unset>",
+            "app_secret": _fp(self.feishu_app_secret),
+            "encrypt_key": _fp(self.feishu_encrypt_key),
+            "master_key": _fp(self.master_key),
+        }
