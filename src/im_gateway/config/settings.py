@@ -215,14 +215,19 @@ class Settings(BaseSettings):
                 problems.append("IMGW_MASTER_KEY is required in production")
             if self.debug:
                 problems.append("debug must be disabled in production")
+            # FeishuClient.verify_and_parse() only authenticates the callback
+            # when an encrypt key (HMAC signature) or a verification token is
+            # configured; with neither, every inbound webhook is accepted
+            # unauthenticated. Refuse to start production that way rather than
+            # leaving an open endpoint that can forge arbitrary user messages.
+            if not self.feishu_encrypt_key.get_secret_value() and not self.feishu_verification_token.get_secret_value():
+                problems.append(
+                    "FEISHU_ENCRYPT_KEY or FEISHU_VERIFICATION_TOKEN is required in production "
+                    "(without one of them webhook callbacks are not authenticated)"
+                )
 
         if self.storage_backend is StorageBackend.POSTGRES and not self.postgres_dsn.get_secret_value():
             problems.append("IMGW_POSTGRES_DSN is required when storage_backend=postgres")
-
-        if self.webhook_tolerance_seconds > 0 and not self.feishu_encrypt_key.get_secret_value():
-            # Signature verification still works with verification token; encrypt key
-            # is only required for encrypted event payloads. No error here.
-            pass
 
         if problems:
             raise SettingsError("; ".join(problems))

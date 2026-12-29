@@ -1,0 +1,19 @@
+# Coverage configuration.
+#
+# This file exists in addition to [tool.coverage.*] in pyproject.toml on
+# purpose: subprocesses started via COVERAGE_PROCESS_START (which pytest-cov
+# sets up so that sandboxed plugin workers and agent subprocesses are also
+# measured) only read .coveragerc / setup.cfg / tox.ini -- they do NOT read
+# pyproject.toml. Without this file the children record statement coverage
+# while the parent records branch coverage, and coverage >= 7.7 refuses to
+# combine the two:
+#
+#   DataError: Can't combine statement coverage data with branch data
+#
+# Keep the two in sync when changing coverage settings.
+[run]
+source = src/im_gateway
+branch = True
+
+[report]
+fail_under = 70

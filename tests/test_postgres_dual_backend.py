@@ -462,13 +462,16 @@ def test_pg_full_gateway_webhook_admin_approval_and_audit(pg_repo: PostgresRepos
         _wait(lambda: (lambda r: r if r.status_code == 200 and r.json().get("message_count", 0) >= 2 else None)(
             client.get("/admin/api/v1/sessions/feishu/oc_pg_app", headers=H)))
 
-        # Every parameter-less GET admin route responds without server error on PG
-        admin_gets = sorted({
-            getattr(r, "path", "") for r in application.routes
-            if "GET" in (getattr(r, "methods", set()) or set())
-            and str(getattr(r, "path", "")).startswith("/admin/api/v1/")
-            and "{" not in str(getattr(r, "path", ""))
-        })
+        # Every parameter-less GET admin route responds without server error on PG.
+        # Enumerate via the OpenAPI schema: since FastAPI 0.169 `include_router`
+        # keeps sub-routes inside an `_IncludedRouter` container instead of
+        # flattening them into `application.routes`, so walking that list no
+        # longer sees the admin API at all.
+        spec = client.get("/openapi.json").json()
+        admin_gets = sorted(
+            p for p, ops in spec.get("paths", {}).items()
+            if p.startswith("/admin/api/v1/") and "{" not in p and "get" in ops
+        )
         assert len(admin_gets) >= 25
         for p in admin_gets:
             resp = client.get(p, headers=H)

@@ -98,4 +98,6 @@ jobs:
       - name: Build image
         run: docker build -f deploy/Dockerfile -t im-gateway:ci .
       - name: Smoke check CLI inside container
-        run: docker run --rm im-gateway:ci profiles
+        # ENTRYPOINT is `tini --`, so anything passed to `docker run` replaces
+        # CMD verbatim. The binary name has to be part of the override.
+        run: docker run --rm im-gateway:ci im-gateway profiles
