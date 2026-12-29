@@ -5,15 +5,15 @@
 ## 核心能力一览
 
 - **多后端可插拔与降级链**：支持 `stdin` / `arg` / `file` 三种 prompt 输入模式，`text` / `json` / `jsonl` 三种输出解析格式，`{session}` 会话续接；`MultiAgentOrchestrator` 支持运行时热切换默认模型、降级链和熔断恢复。
-- **全渠道接入**：飞书原生（签名/加解密/消息卡片/代码围栏安全分段）、企业微信（AES-CBC + SHA1 + XXE 防护）、钉钉（加签 webhook）、Slack（v0 签名防篡改）。
+- **全渠道接入**：飞书原生（签名/加解密/消息卡片/代码围栏安全分段）、企业微信（AES-CBC + SHA1 + XXE 防护）、钉钉（加签 webhook）、Slack（v0 签名防篡改）。各渠道的能力深度不同，详见下方[渠道能力矩阵](#渠道能力矩阵)。
 - **生产级持久队列与完整双后端**：默认 SQLite WAL 队列；可选 PostgreSQL 16 完整双后端（`FOR UPDATE SKIP LOCKED` 多副本并发领取 + 方言桥翻译全部 typed SQL，审批/Cron/RBAC/ABAC/合规/审计链在 PG 下全部可用，CI 真实 Postgres 16 集成测试门禁）。支持租约领取与同会话串行、崩溃租约回收、指数退避重试、死信队列（DLQ）与 dry-run/批量重放。
 - **完整运维管理面**：`/admin` 内置零 CDN 依赖单页控制台（14 个视图，含附件与文档、审批中心、定时任务）+ `/admin/api/v1` 70+ REST 接口，支持 HMAC 令牌签发、防爆破 IP 锁定、RBAC 角色继承与细粒度权限点、配置快照 diff/回滚。
 - **安全与数据合规**：不可篡改哈希链审计（含 HMAC 检查点）、访问策略引擎（CIDR/时段/正则/斜杠命令/长度）、带 MOD 11-2 与 Luhn 校验的 PII 检测、提示词注入检测与出站密钥扫描、主体数据导出/假名化擦除与 TTL 保留策略。
 - **插件与扩展**：8 个内置插件、受限 `builtins` 进程内沙箱与子进程沙箱、9 种生命周期 Hook 总线（进程内与**子进程 HookBus IPC 桥**双模式一致支持，含优先级交错、超时进程回收、连续错误熔断），配置热更新实时下发（`ctx.config` + `on_config_update`）、版本化安装/回滚。
 - **可观测性**：Prometheus 指标导出、W3C `traceparent` + OTLP/HTTP trace 导出与瀑布图、分级健康探针（live/ready）、内置告警引擎与运维报告。
 - **工程化验证工具链**：多渠道与 profile 契约测试套件、支持 RPS 限速的异步压测器、确定性混沌注入与真实队列恢复场景、微基准套件。
-- **流式输出与飞书渐进卡片**：`provider.stream` 增量 UTF-8 解码与 JSONL delta/快照差分，进程组超时回收；`complete_streaming` 未产出首字符前才降级防重复拼接；飞书卡片节流原地更新并自动回退纯文本分段。
-- **人机审批闭环（HITL）**：高危命令正则拦截 → 飞书审批卡片按钮 / `/approve` 斜杠 / Admin API 三路决策（CAS 防并发重批 + 审批人白名单）→ HMAC 签名绑定会话的单次消费令牌重入队列，恰好执行一次。
+- **流式输出与渐进卡片（飞书）**：`provider.stream` 增量 UTF-8 解码与 JSONL delta/快照差分，进程组超时回收；`complete_streaming` 未产出首字符前才降级防重复拼接；飞书卡片节流原地更新并自动回退纯文本分段。其他渠道为纯文本分段回退。
+- **人机审批闭环（HITL）**：高危命令正则拦截 → 飞书审批卡片按钮（其他渠道走 `/approve` 斜杠命令）/ `/approve` 斜杠 / Admin API 三路决策（CAS 防并发重批 + 审批人白名单）→ HMAC 签名绑定会话的单次消费令牌重入队列，恰好执行一次。
 - **Cron 持久化调度与数据级 ABAC**：支持时区/DST、5/6 字段、英文别名与 Vixie 日/周并集语义的 cron 解析；misfire/overlap 策略、运行历史与连续失败自动停用；ABAC 递归条件树、`value_from` 属主比对、CIDR 与跨夜时段窗口接入会话/消息/合规接口。
 - **多模态附件与文档理解管线**：飞书文件/图片/富文本内嵌图片与文件、Slack 文件自动下载与 CAS 存储；安全解析 DOCX（标题/列表/表格）、XLSX（多工作表/共享字符串/公式/稀疏列）、PPTX（页序排序）、PDF（`pypdf` 主引擎 + ASCII85/Flate 纯 Python 兜底）、GB18030/BOM 文本、HTML/CSV/JSON/代码；防 zip 炸弹/XXE/路径穿越/加密文件/SSRF；附件正文提示词注入拦截时正文与本地路径双重隔离；自动向具备读文件能力的 headless CLI 下发本地图片/提取文本路径，并可选接入视觉模型描述。
 - **企业知识库与混合检索 RAG**：命名空间化集合 + ACL（private/public/scoped + chat/用户/角色）严格隔离；结构感知分块保证 `text[start:end] == chunk.text` 原文偏移不变量；BM25 + 向量 RRF 混合检索 + MMR 去冗余（CJK bigram+单字混合词项，本地哈希嵌入零依赖、可切换 OpenAI 兼容 HTTP 嵌入）；`kb_search` 工具走治理器按调用者身份过滤、可选自动知识召回与 `[S*]` 引用溯源（无效引用自动清洗防幻觉）；入库文本过注入扫描；`/kb` 斜杠命令与 Admin API/CLI 全套管理。
@@ -44,6 +44,24 @@
 
 更多细节见 [docs/architecture.md](docs/architecture.md)。
 
+## 渠道能力矩阵
+
+四个渠道共用同一套 Ingress / 队列 / Agent 编排 / 管理面，差异只在下图的接入与出站层。**飞书是当前唯一深度实现的渠道**，其余三家为互操作级支持：
+
+| 能力 | 飞书 | 企业微信 | 钉钉 | Slack |
+| --- | :---: | :---: | :---: | :---: |
+| 回调验签 / 解密 | ✅ 签名 + 加解密 | ✅ AES-CBC + SHA1 | ✅ 加签 | ✅ v0 签名 |
+| 文本收发 | ✅ | ✅ | ✅ | ✅ |
+| Markdown / 卡片发送 | ✅ 消息卡片 | ✅ 文本卡片 | ✅ ActionCard | ✅ Block Kit |
+| 卡片**原地更新**（流式渐进） | ✅ | — | — | ✅ |
+| 文件 / 图片**上传** | ✅ | — | — | — |
+| 文件 / 图片**下载**（入 CAS） | ✅ | — | — | ✅ |
+| 表情回应 / 消息撤回 / 置顶 | ✅ | — | — | 部分（仅回应） |
+| 富文本内嵌图片解析 | ✅ | — | — | — |
+| 审批卡片按钮（HITL） | ✅ | — | — | — |
+
+「—」表示该渠道适配器未实现，走通用回退路径：审批改用 `/approve` 斜杠命令或 Admin API，长回复退化为纯文本分段，附件需由用户另行提供路径。若你需要某个渠道补齐上述能力，`ChannelAdapter` 的接口是稳定的，可参照 `src/im_gateway/im/feishu/` 实现。
+
 ## 5 分钟快速开始（零外部模型依赖）
 
 用内置 `custom-stdio`（即 `cat`）作为冒烟模型后端，不需要任何真实大模型账号即可跑通端到端链路：
@@ -57,6 +75,8 @@ im-gateway init --dir . --feishu-app-id cli_your_app_id --feishu-app-secret your
 im-gateway check
 im-gateway serve
 ```
+
+> 上面以飞书为例。其他渠道改配对应的环境变量即可（企业微信 / 钉钉 / Slack 的回调都走 `POST /webhooks/{channel_name}`），各自的验签密钥字段见 [docs/operations-runbook.md](docs/operations-runbook.md)。
 
 打开浏览器访问 `http://127.0.0.1:8000/admin`，输入 `.env` 中的 `IMGW_ADMIN_TOKEN` 即可进入运维控制台。
 
@@ -119,7 +139,7 @@ kubectl apply -k deploy/k8s/
 | --- | --- |
 | `GET /` / `GET /profiles` | 网关基本信息与可用模型 profile |
 | `POST /webhook` | 飞书事件回调（支持 url_verification challenge） |
-| `POST /webhooks/{channel_name}` | 企微 / 钉钉 / Slack 等渠道回调入口 |
+| `POST /webhooks/{channel_name}` | 企微 / 钉钉 / Slack 等渠道回调入口（与「渠道能力矩阵」一节对应） |
 | `GET /healthz`、`GET /readyz` | 存活探针与分级就绪探针 |
 | `GET /metrics` / `GET /metrics/prometheus` | JSON 指标快照与 Prometheus 文本格式指标 |
 | `GET /admin`、`/admin/api/v1/*` | 管理控制台与 REST API（Bearer Token + RBAC） |
