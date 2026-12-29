@@ -30,7 +30,12 @@ class PermissionError(RuntimeError):
 
 
 class ResourceLimits(BaseModel):
-    max_memory_mb: int = Field(default=256, ge=32, le=4096)
+    # NOTE: the sandbox enforces this via RLIMIT_AS on the worker process. The
+    # worker must import the plugin SDK, which pulls in pydantic-core (a large
+    # Rust extension); importing it needs well over 256 MB of address space, so
+    # a lower default makes every subprocess-sandboxed plugin fail to load with
+    # "failed to map segment from shared object". 512 MB is the measured floor.
+    max_memory_mb: int = Field(default=512, ge=32, le=4096)
     max_cpu_seconds: int = Field(default=20, ge=1, le=300)
     max_open_files: int = Field(default=64, ge=16, le=1024)
     max_wall_seconds: float = Field(default=10.0, ge=0.5, le=120.0)

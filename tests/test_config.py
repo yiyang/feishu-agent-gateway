@@ -40,10 +40,40 @@ def test_production_valid_settings() -> None:
         feishu_app_id="cli_abc12345",
         feishu_app_secret=SecretStr("super-secret-value"),
         master_key=SecretStr("00" * 32),
+        feishu_verification_token=SecretStr("vtoken"),
     )
     assert s.environment == "production"
     assert "sha256:" in s.secret_fingerprint()["app_secret"]
     assert "super-secret-value" not in str(s.secret_fingerprint())
+
+
+def test_production_requires_webhook_authentication() -> None:
+    """Production must not start with an unauthenticated webhook endpoint.
+
+    FeishuClient.verify_and_parse() skips signature/token checks entirely when
+    both the encrypt key and the verification token are empty, which would let
+    anyone forge inbound messages.
+    """
+    base = dict(
+        environment="production",
+        feishu_app_id="cli_abc12345",
+        feishu_app_secret=SecretStr("super-secret-value"),
+        master_key=SecretStr("00" * 32),
+    )
+
+    with pytest.raises(ValidationError, match="FEISHU_ENCRYPT_KEY or FEISHU_VERIFICATION_TOKEN"):
+        Settings(**base)
+
+    # Either one of the two credentials is enough to authenticate callbacks.
+    assert Settings(**base, feishu_verification_token=SecretStr("vtoken")).environment == "production"
+    assert Settings(**base, feishu_encrypt_key=SecretStr("ekey")).environment == "production"
+
+
+def test_development_may_run_without_webhook_authentication() -> None:
+    """The strict check is production-only; local smoke runs stay convenient."""
+    s = Settings(environment="development", feishu_app_id="cli_x", feishu_app_secret=SecretStr("s"))
+    assert s.feishu_encrypt_key.get_secret_value() == ""
+    assert s.feishu_verification_token.get_secret_value() == ""
 
 
 def test_secret_str_not_leaked_in_repr() -> None:
